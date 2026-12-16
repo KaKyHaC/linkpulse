@@ -75,7 +75,7 @@ When your active link degrades or drops, LinkPulse switches macOS system-wide ro
 Requires Xcode Command Line Tools (or Xcode) on macOS:
 
 ```bash
-git clone https://github.com/<your-username>/linkpulse.git
+git clone https://github.com/KaKyHaC/linkpulse.git
 cd linkpulse
 ./scripts/build.sh --install
 ```
