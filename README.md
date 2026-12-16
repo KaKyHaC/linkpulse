@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/screenshots/app-icon.png" width="96" height="96" alt="LinkPulse Icon" />
+  <img src="Resources/LinkPulse.png" width="96" height="96" alt="LinkPulse Icon" />
 </p>
 
 <h1 align="center">LinkPulse</h1>
