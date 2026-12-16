@@ -15,20 +15,21 @@ public struct SetupGuideView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Button(action: onBack) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                        Text("Назад")
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
+            ZStack {
                 Text("Справка и советы")
                     .font(.system(size: 13, weight: .semibold))
-                Spacer()
+
+                HStack {
+                    Button(action: onBack) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                            Text("Назад")
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
             }
 
             ScrollView {
