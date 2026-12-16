@@ -43,6 +43,31 @@ private final class PipeBuffer: @unchecked Sendable {
 
 private final class AsyncProcessState: @unchecked Sendable {
     private let lock = NSLock()
+    private weak var child: Process?
+    private var cancelled = false
+
+    func started(_ process: Process) {
+        lock.lock()
+        child = process
+        let shouldStop = cancelled
+        lock.unlock()
+        if shouldStop && process.isRunning { process.terminate() }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let process = child
+        lock.unlock()
+        if let process = process, process.isRunning { process.terminate() }
+    }
+
+    func forceStop() {
+        lock.lock()
+        let process = child
+        lock.unlock()
+        if let process = process, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    }
     private var finished = false
     private var didTimeout = false
     private var timer: DispatchSourceTimer?
@@ -86,7 +111,18 @@ public enum ShellRunner {
         arguments: [String],
         timeout: TimeInterval = 10.0
     ) async -> CommandResult {
-        await withCheckedContinuation { continuation in
+        let state = AsyncProcessState()
+        return await withTaskCancellationHandler(operation: {
+            await execute(executable, arguments, timeout, state)
+        }, onCancel: { state.cancel() })
+    }
+
+    private static func execute(_ executable: String, _ arguments: [String], _ timeout: TimeInterval,
+                                _ state: AsyncProcessState) async -> CommandResult {
+        guard !Task.isCancelled else {
+            return CommandResult(exitCode: -1, stdout: "", stderr: "Cancelled", timedOut: false)
+        }
+        return await withCheckedContinuation { continuation in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
@@ -103,7 +139,6 @@ public enum ShellRunner {
             outBuffer.attach(to: outHandle)
             errBuffer.attach(to: errHandle)
 
-            let state = AsyncProcessState()
 
             let complete = { (exitCode: Int32, timedOut: Bool) in
                 let (shouldComplete, activeTimer) = state.tryBeginCompletion()
@@ -129,6 +164,7 @@ public enum ShellRunner {
 
             do {
                 try process.run()
+                state.started(process)
             } catch {
                 outHandle.readabilityHandler = nil
                 errHandle.readabilityHandler = nil
@@ -155,9 +191,7 @@ public enum ShellRunner {
                     process.terminate()
                 }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
-                    if process.isRunning {
-                        kill(process.processIdentifier, SIGKILL)
-                    }
+                    state.forceStop()
                     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.3) {
                         complete(-2, true)
                     }
@@ -167,6 +201,7 @@ public enum ShellRunner {
                 timeoutTimer.resume()
             } else {
                 timeoutTimer.cancel()
+                timeoutTimer.resume()
             }
         }
     }

@@ -41,7 +41,7 @@ rm -rf "$BUILD_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 echo "==> Compiling arm64 (Apple Silicon M1+)..."
-swiftc \
+swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   -O \
   -target arm64-apple-macosx12.0 \
   -sdk "$SDK_PATH" \
@@ -50,7 +50,7 @@ swiftc \
   -o "$BUILD_DIR/LinkPulse-arm64"
 
 echo "==> Compiling x86_64 (Intel i7)..."
-swiftc \
+swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   -O \
   -target x86_64-apple-macosx12.0 \
   -sdk "$SDK_PATH" \
@@ -67,9 +67,10 @@ chmod +x "$MACOS_DIR/LinkPulse"
 
 echo "==> Generating AppIcon.icns..."
 ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
-swift "$ROOT_DIR/scripts/make_icon.swift" "$ICONSET_DIR"
+swift -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" "$ROOT_DIR/scripts/make_icon.swift" "$ICONSET_DIR"
 iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
 
+cp "$ROOT_DIR/scripts/setup-android-usb.sh" "$RESOURCES_DIR/"
 echo "==> Copying Info.plist..."
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 

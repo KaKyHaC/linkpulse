@@ -256,8 +256,10 @@ public struct SparklineView: View {
 
     private func normalizedPoints(in size: CGSize, minV: Double, maxV: Double) -> [CGPoint] {
         guard points.count >= 2, size.width > 0, size.height > 0 else { return [] }
-        return points.enumerated().map { idx, pt in
-            let x = size.width * CGFloat(idx) / CGFloat(max(points.count - 1, 1))
+        let start = points[0].timestamp
+        let duration = max(0.001, points[points.count - 1].timestamp.timeIntervalSince(start))
+        return points.map { pt in
+            let x = size.width * CGFloat(pt.timestamp.timeIntervalSince(start) / duration)
             let y = yPosition(for: pt.value, height: size.height, minV: minV, maxV: maxV)
             return CGPoint(x: x, y: y)
         }

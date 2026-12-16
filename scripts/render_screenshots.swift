@@ -162,6 +162,7 @@ struct ScreenshotRenderer {
         )
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .preferredColorScheme(.dark)
+        .environment(\.displayScale, 2)
 
         let hosting = NSHostingView(rootView: root)
         hosting.frame = NSRect(origin: .zero, size: size)

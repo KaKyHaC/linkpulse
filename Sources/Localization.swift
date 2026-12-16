@@ -21,7 +21,7 @@ public struct L10n {
         self.lang = lang
     }
 
-    private func t(_ en: String, _ uk: String) -> String {
+    func t(_ en: String, _ uk: String) -> String {
         lang == .uk ? uk : en
     }
 
@@ -79,13 +79,13 @@ public struct L10n {
         t("Auto — automatically switch to the best channel", "Auto — автоматичне перемикання на найкращий канал")
     }
     public var tooltipLock: String {
-        t("Lock — keep current channel fixed (great for calls)", "Lock — зафіксувати поточний канал (зручно для дзвінків)")
+        t("Lock — keep current channel fixed (right-click for a timer)", "Lock — зафіксувати поточний канал (правий клік для таймера)")
     }
     public var tooltipPause: String {
         t("Pause — disable auto-switching, monitoring only", "Pause — зупинити автоперемикання, лише моніторинг")
     }
     public var tooltipSpeedtest: String {
-        t("Measure speed on all channels now", "Виміряти швидкість усіх каналів зараз")
+        t("Test all connections, including those with limits", "Перевірити всі канали, включно з лімітованими")
     }
     public var tooltipGuide: String {
         t("Setup guide & tips", "Довідка та поради з підключення")
@@ -135,12 +135,12 @@ public struct L10n {
     public var okButton: String { t("OK", "ОК") }
     public var noBackupTitle: String { t("No backup channels", "Немає резервних каналів") }
     public var noBackupSubtitle: String {
-        t("Plug in a smartphone via USB or open Guide to set up a 2nd zero-drop link.", "Підключи смартфон через USB або відкрий Довідку, щоб налаштувати 2-й канал без розривів.")
+        t("Plug in a smartphone via USB or open Guide to set up a backup link.", "Підключи смартфон через USB або відкрий Довідку, щоб налаштувати 2-й канал.")
     }
     public var guideButton: String { t("Guide", "Довідка") }
     public var recentSwitches: String { t("Recent switches", "Останні перемикання") }
     public var searchingInterfaces: String { t("Searching for network interfaces...", "Пошук мережевих інтерфейсів...") }
-    public var quitAndRestore: String { t("Quit & Restore Wi-Fi", "Вимкнути і повернути як було") }
+    public var quitAndRestore: String { t("Quit & Restore Network", "Вимкнути і повернути як було") }
 
     // MARK: - Switch Reasons & Notifications
     public var reasonManual: String { t("Manual", "Вручну") }
@@ -262,7 +262,7 @@ public struct L10n {
     }
 
     public var guideCombosTitle: String {
-        t("3. Recommended Setups (2–3 zero-drop links)", "3. Рекомендовані зв'язки (2–3 канали без розривів)")
+        t("3. Recommended Setups (2–3 links)", "3. Рекомендовані зв'язки (2–3 канали)")
     }
     public var guideCombosSteps: [String] {
         [
@@ -277,12 +277,12 @@ public struct L10n {
     }
     public var guideFeaturesSteps: [String] {
         [
-            t("Auto (↻) — probes all active interfaces in parallel without drops. Fails over on outage (~10s) or upgrades when another link is steadily faster (~20s, 45s anti-flap cooldown).", "Auto (↻) — моніторить усі підключені канали паралельно без розривів. Перемикає при обриві (~10 с) або коли інший канал стабільно швидший (~20 с, пауза від смикання 45 с)."),
+            t("Auto (↻) follows the selected policy. An emergency requires two bad checks and a fresh backup. Switching can interrupt active sessions.", "Auto (↻) враховує обрану стратегію. Для аварійного переходу потрібні дві невдалі перевірки та перевірений резерв. Активні сеанси можуть перерватися."),
             t("Lock (🔒) — freezes the active link during important calls (Zoom / Meet) while continuing background monitoring.", "Lock (🔒) — заморожує поточний канал на час важливого дзвінка (Zoom / Meet), при цьому моніторинг інших каналів триває."),
             t("Pause (⏸) — disables auto-switching while keeping live monitoring and manual 1-click switching.", "Pause (⏸) — вимикає автоперемикання, залишаючи лише моніторинг і ручний вибір."),
-            t("Home Wi-Fi (🏠) — star your home network. Once stable internet returns there, LinkPulse fails back automatically and notifies you.", "Домашній Wi-Fi (🏠) — познач домашню мережу іконкою будиночка. Щойно на ній повернеться стабільний інтернет, LinkPulse поверне трафік назад і надішле сповіщення."),
+            t("Home Wi-Fi (🏠) — mark your home network and choose Prefer home Wi-Fi to return after three stable checks.", "Домашній Wi-Fi (🏠) — познач мережу та вибери пріоритет домашнього Wi-Fi для повернення після трьох стабільних перевірок."),
             t("Comfort Score (0–100) — logarithmic download speed base minus penalties for packet loss (−2.5 per %), high ping (>60 ms), and jitter (>20 ms).", "Бал комфорту (0–100) — рахується від швидкості завантаження (логарифмічна шкала) мінус штрафи за втрати пакетів (−2.5 за кожен %), високий пінг (>60 мс) і джиттер (>20 мс)."),
-            t("Quit & Restore Wi-Fi — restores your original macOS network service order in milliseconds.", "Вимкнути і повернути як було — відновлює початковий порядок мереж macOS за долі секунди.")
+            t("Quit & Restore Network attempts to undo changes made by LinkPulse. Pending restoration is retried at launch.", "Під час виходу LinkPulse скасовує власні зміни. Якщо це не вдасться, програма повторить спробу під час запуску.")
         ]
     }
 

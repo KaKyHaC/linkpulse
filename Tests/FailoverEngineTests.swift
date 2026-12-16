@@ -2,8 +2,8 @@ import Foundation
 
 @main
 struct TestRunner {
-    static func main() {
-        runAllTests()
+    static func main() async {
+        await runAllTests()
     }
 }
 
@@ -56,7 +56,7 @@ func makeChannel(
     )
 }
 
-func runAllTests() {
+func runAllTests() async {
 
 // 1. Test parseNetworkServiceOrder
 let serviceOutput = """
@@ -357,22 +357,12 @@ let largeSync = ShellRunner.runSync(
 )
 expect(!largeSync.timedOut && largeSync.exitCode == 0 && largeSync.stdout.count == 150000, "ShellRunner.runSync reads 150KB without deadlock")
 
-final class AsyncResultBox: @unchecked Sendable {
-    var value: CommandResult?
-}
-let asyncSem = DispatchSemaphore(value: 0)
-let largeAsyncBox = AsyncResultBox()
-Task {
-    largeAsyncBox.value = await ShellRunner.run(
-        executable: "/bin/sh",
-        arguments: ["-c", "head -c 150000 /dev/zero | tr '\\0' 'B'"],
-        timeout: 5.0
-    )
-    asyncSem.signal()
-}
-_ = asyncSem.wait(timeout: .now() + 6.0)
-let largeAsyncRes = largeAsyncBox.value
-expect(largeAsyncRes != nil && !largeAsyncRes!.timedOut && largeAsyncRes!.exitCode == 0 && largeAsyncRes!.stdout.count == 150000, "ShellRunner.run reads 150KB without deadlock")
+let largeAsyncRes = await ShellRunner.run(
+    executable: "/bin/sh",
+    arguments: ["-c", "head -c 150000 /dev/zero | tr '\\0' 'B'"],
+    timeout: 5.0
+)
+expect(!largeAsyncRes.timedOut && largeAsyncRes.exitCode == 0 && largeAsyncRes.stdout.count == 150000, "ShellRunner.run reads 150KB without deadlock")
 
 // 21. Test NotificationManager.appleScriptArguments safely passes malicious strings via argv
 let evilTitle = "Wi-Fi\" & do shell script \"id"
@@ -382,9 +372,212 @@ let dashIdx = osaArgs.firstIndex(of: "--")
 expect(dashIdx != nil && osaArgs.count == dashIdx! + 3 && osaArgs[dashIdx! + 1] == evilBody && osaArgs[dashIdx! + 2] == evilTitle, "NotificationManager passes title/body safely via argv after --")
 expect(!osaArgs[..<(dashIdx ?? 0)].contains(where: { $0.contains("shell script") }), "osascript script body contains no interpolated payload")
 
+
+let blockedScore = InterfaceProber.computeHealthScore(avgPingMs: nil, jitterMs: nil, packetLossPct: 100, httpOK: true, speedMbps: 20)
+expect(InterfaceProber.classifyStatus(score: blockedScore, httpOK: true, packetLossPct: 100, avgPingMs: nil) == .healthy, "ICMP filtering does not imply outage")
+expect(!InterfaceProber.parseCurlTrace("302 0.05").httpOK, "redirect is not connectivity confirmation")
+let clean = ProbeSample(timestamp: now, avgPingMs: 35, jitterMs: 1, packetLossPct: 0, httpOK: true, ttfbMs: 55, speedMbps: nil, score: 90)
+expect(FailoverEngine.windowLoss(raw: 25, history: [clean,clean,clean,clean], now: now) == 5, "smooth a single lost packet")
+expect(FailoverEngine.windowLoss(raw: 100, history: [clean], now: now) == 100, "full outage bypasses smoothing")
+expect(FailoverEngine.windowLoss(raw: 25, history: [clean], now: now.addingTimeInterval(60)) == 25, "ignore expired samples")
+let slowHome = makeChannel(iface: "en0", service: "Wi-Fi", kind: .wifi, isActive: true, isHome: true, score: 45, speed: 1)
+func decide(_ active: NetworkChannel, _ backup: NetworkChannel, _ policy: RoutingPolicy = .preferHome,
+            fresh: Bool = true, automatic: Bool = true) -> String? {
+    var settings = AppSettings.default
+    settings.routingPolicy = policy
+    settings.links[backup.policyKey, default: LinkPolicy()].allowAutomatic = automatic
+    return FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(mode: .auto, channels: [active, backup],
+        activeInterface: active.interfaceName, freshlyProbedInterfaces: fresh ? [active.interfaceName, backup.interfaceName] : [active.interfaceName],
+        emergencyBadStreak: 1, betterCandidateStreak: [backup.interfaceName: 3], homeHealthyStreak: 2,
+        lastSwitchAt: nil, now: now, settings: settings)).targetInterface
+}
+expect(decide(slowHome, iphoneGood) == "en5" && decide(iphoneActive, slowHome) == nil, "no slow home oscillation")
+var fast = iphoneGood
+fast.score = 98
+fast.speedMbps = 90
+var decent = wifiRecovered
+decent.score = 72
+decent.speedMbps = 5
+expect(decide(decent, fast) == nil && decide(fast, decent) == "en0", "home priority is consistent in both directions")
+expect(decide(decent, fast, .bestQuality) == "en5" && decide(fast, decent, .bestQuality) == nil, "quality ignores home flag")
+expect(decide(slowHome, iphoneGood, .failoverOnly) == nil && decide(wifiDead, iphoneGood, .failoverOnly) == "en5", "failover only skips upgrades")
+expect(decide(wifiDead, iphoneGood, fresh: false) == nil, "emergency rejects stale backups")
+expect(decide(wifiDead, iphoneGood, automatic: false) == nil, "excluded backup cannot be auto-selected")
+var activeName = "en0"
+var upgradeStreaks: [String: Int] = [:]
+var homeStreak = 0
+var changed: Date?
+var switches: [String] = []
+for i in 0...20 {
+    let time = now.addingTimeInterval(Double(i * 20))
+    let result = FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(mode: .auto,
+        channels: [slowHome, fast], activeInterface: activeName, emergencyBadStreak: 0,
+        betterCandidateStreak: upgradeStreaks, homeHealthyStreak: homeStreak,
+        lastSwitchAt: changed, now: time, settings: .default))
+    upgradeStreaks = result.nextBetterCandidateStreak
+    homeStreak = result.nextHomeHealthyStreak
+    if let target = result.targetInterface {
+        activeName = target
+        changed = time
+        switches.append(target)
+    }
+}
+expect(switches == ["en5"], "21 unchanged observations produce one upgrade and no bounce")
+var preferred = AppSettings.default
+let androidGood = makeChannel(iface: "feth0", service: nil, kind: .androidUSB, isActive: false, score: 71)
+preferred.links[androidGood.policyKey, default: LinkPolicy()].priority = 5
+let priorityDecision = FailoverEngine.evaluateFailoverDecision(FailoverDecisionInput(mode: .auto,
+    channels: [wifiDead, iphoneGood, androidGood], activeInterface: "en0", emergencyBadStreak: 1,
+    betterCandidateStreak: [:], homeHealthyStreak: 0, lastSwitchAt: nil, now: now, settings: preferred))
+expect(priorityDecision.targetInterface == "feth0", "priority selects among viable emergency links")
+let filtered = makeChannel(iface: "en0", service: "Wi-Fi", kind: .wifi, isActive: true,
+    score: blockedScore, ping: nil, loss: 100, httpOK: true, speed: 20)
+expect(decide(filtered, iphoneGood, .failoverOnly) == nil, "blocked ICMP does not cause emergency switch")
+expect(decide(wifiDead, filtered, .failoverOnly) == nil, "skip duplicate active interface")
+let prefixedRoutes = NetworkDiscovery.parseRoutingGateways("default 10.0.0.1 UGScI en0\ndefault 10.0.0.2 UGSc en0")
+expect(prefixedRoutes.gatewaysByInterface["en0"] == "10.0.0.2", "unscoped gateway wins over earlier scoped gateway")
+var testSettings = AppSettings.default
+testSettings.speedtestIntervalSec = 0
+func scheduled(_ manual: Bool, _ used: Int = 0) -> Bool {
+    FailoverEngine.shouldTest(iphoneGood, settings: testSettings, manual: manual, used: used, last: nil, now: now, multiplier: 4)
+}
+expect(!scheduled(false) && scheduled(true), "manual mode blocks automatic startup test")
+testSettings.speedtestIntervalSec = 120
+testSettings.links[iphoneGood.policyKey, default: LinkPolicy()].dailyMiB = 1
+expect(scheduled(false, 524288) && !scheduled(false, 524289), "respect full download budget")
+testSettings.links[iphoneGood.policyKey]?.automaticTests = false
+expect(!scheduled(false) && scheduled(true), "per-link test opt out")
+expect((try? JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(testSettings))) == testSettings, "link preferences survive restart")
+
+let suite = "LinkPulseTests.\(UUID())"
+let defaults = UserDefaults(suiteName: suite)!
+defer { defaults.removePersistentDomain(forName: suite) }
+let store = SettingsStore(defaults: defaults)
+var order = ["iPhone USB", "Wi-Fi"]
+var failWrite = true
+var writes = 0
+var underlying = "en0"
+var gateway = "192.168.1.1"
+var followOrder = false
+var permitted = true
+let routes = RouteSwitcher(settingsStore: store) { executable, args, _ in
+    var out = ""
+    var code: Int32 = 0
+    if args.contains("-l") {
+        code = permitted ? 0 : 1
+    } else if executable == "/usr/sbin/netstat" {
+        out = "default \(gateway) UGScg \(underlying)"
+    } else if args.contains("/sbin/route"), let gw = args.last {
+        gateway = gw
+        underlying = gw == "192.168.1.1" ? "en0" : "feth0"
+    } else if executable == "/usr/sbin/networksetup" {
+        out = order.enumerated().map { "(\($0.offset + 1)) \($0.element)\n(Hardware Port: \($0.element), Device: en\($0.offset))" }.joined(separator: "\n")
+    } else if args.contains("-ordernetworkservices") && !args.contains("-l") {
+        writes += 1
+        if failWrite { code = 1 } else { order = Array(args.dropFirst(3)) }
+        if followOrder { underlying = order.first == "Wi-Fi" ? "en0" : "en5" }
+    }
+    return CommandResult(exitCode: code, stdout: out, stderr: "", timedOut: false)
+}
+expect(routes.restoreOriginalOrderSync() && writes == 0, "monitoring alone never changes order")
+store.saveOriginalServiceOrder(["Wi-Fi","iPhone USB"])
+defaults.set(order, forKey: "LinkPulse.appliedOrder")
+expect(!routes.restoreOriginalOrderSync() && store.loadOriginalServiceOrder() != nil, "failed restoration keeps recovery data")
+failWrite = false
+expect(routes.restoreOriginalOrderSync() && order.first == "Wi-Fi" && store.loadOriginalServiceOrder() == nil, "successful retry verifies order and clears journal")
+store.saveOriginalServiceOrder(["iPhone USB","Wi-Fi"])
+defaults.set(["iPhone USB","Wi-Fi"], forKey: "LinkPulse.appliedOrder")
+expect(routes.restoreOriginalOrderSync() && writes == 2 && order.first == "Wi-Fi", "do not overwrite external reorder")
+
+
+func switched(_ result: SwitchOutcome) -> Bool {
+    if case .success = result { return true }
+    return false
+}
+let unconfirmed = await routes.switchTo(channel: iphoneGood)
+expect(!switched(unconfirmed) && order.first == "Wi-Fi", "unconfirmed route rolls back instead of reporting success")
+followOrder = true
+let confirmed = await routes.switchTo(channel: iphoneGood)
+expect(switched(confirmed) && underlying == "en5" && store.loadOriginalServiceOrder()?.first == "Wi-Fi", "confirmed switch saves original order")
+let restarted = RouteSwitcher(settingsStore: store, run: { executable, args, timeout in
+    if executable == "/usr/sbin/networksetup" {
+        let text = order.enumerated().map { "(\($0.offset + 1)) \($0.element)\n(Hardware Port: \($0.element), Device: en\($0.offset))" }.joined(separator: "\n")
+        return CommandResult(exitCode: 0, stdout: text, stderr: "", timedOut: false)
+    }
+    if !args.contains("-l") { order = Array(args.dropFirst(3)); underlying = "en0" }
+    return CommandResult(exitCode: 0, stdout: "", stderr: "", timedOut: false)
+})
+let recovered = await restarted.recover()
+expect(recovered && order.first == "Wi-Fi", "restart recovers interrupted override")
+let bridge = await routes.switchTo(channel: s24Slow)
+expect(switched(bridge) && underlying == "feth0" && store.loadDidOverrideDefaultRoute(), "USB bridge gateway verified")
+expect(routes.restoreOriginalOrderSync() && gateway == "192.168.1.1" && !store.loadDidOverrideDefaultRoute(), "USB gateway restored and verified")
+permitted = false
+routes.invalidateAuthorizationCache()
+let beforeDenied = writes
+let denied = await routes.switchTo(channel: iphoneGood)
+expect(!switched(denied) && writes == beforeDenied, "no mutation without authorization")
+expect(NetworkDiscovery.receiveMbps(before: 0, after: 6_250_000, elapsed: 5) == 10, "passive receive rate uses elapsed time")
+expect(NetworkDiscovery.receiveMbps(before: 25, after: 0, elapsed: 5) == nil, "ignore reset byte counters")
+expect(NetworkDiscovery.receiveMbps(before: 0, after: 200_000, elapsed: 3600) == nil, "ignore sleep intervals")
+let cancelStart = Date()
+let sleeper = Task { await ShellRunner.run(executable: "/bin/sleep", arguments: ["5"], timeout: 6) }
+try? await Task.sleep(nanoseconds: 100_000_000)
+sleeper.cancel()
+let cancelled = await sleeper.value
+expect(cancelled.exitCode != 0 && Date().timeIntervalSince(cancelStart) < 3, "cancellation stops child process")
+await testMonitoring(store)
 if failures > 0 {
     fputs("Total failures: \(failures)\n", stderr)
     exit(1)
 }
 print("ALL TESTS PASSED!")
+}
+
+private actor SimulatedProber: ChannelProbing {
+    func probeHealth(interface: String, targetHost: String, packetCount: Int) async -> HealthProbeResult {
+        HealthProbeResult(interfaceName: interface,
+            ping: PingStats(transmitted: 4, received: 4, packetLossPct: 0, minMs: 10, avgMs: 12, maxMs: 14, jitterMs: 1),
+            httpOK: true, ttfbMs: 50)
+    }
+
+    func probeSpeed(interface: String, sizeKB: Int) async -> SpeedProbeResult {
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        return SpeedProbeResult(interfaceName: interface, speedMbps: 20, bytesDownloaded: 1024)
+    }
+}
+
+@MainActor
+private func testMonitoring(_ store: SettingsStore) async {
+    var settings = AppSettings.default
+    settings.speedtestIntervalSec = 0
+    store.saveSettings(settings)
+    var name = "Network A"
+    let engine = FailoverEngine(store: store, prober: SimulatedProber()) {
+        [DiscoveredInterface(interfaceName: "en0", serviceName: "Wi-Fi", hardwarePort: "Wi-Fi",
+            ipAddress: "192.168.1.2", gateway: "192.168.1.1", ssid: name, kind: .wifi, isPrimaryDefaultRoute: true)]
+    }
+    await engine.runProbeCycle(forceSpeedtest: false)
+    expect(!engine.isRunningSpeedtest && engine.activeChannel?.speedMbps == nil, "startup respects Manual")
+    await engine.runProbeCycle(forceSpeedtest: true)
+    expect(engine.isRunningSpeedtest && !engine.isProbing, "manual speed test runs outside health cycle")
+    await engine.runProbeCycle(forceSpeedtest: false)
+    expect(engine.isRunningSpeedtest && engine.activeChannel?.history.count == 3, "health cycles continue while downloading")
+    name = "Network B"
+    await engine.runProbeCycle(forceSpeedtest: false)
+    expect(engine.activeChannel?.history.count == 1, "SSID change resets history on same device")
+    try? await Task.sleep(nanoseconds: 500_000_000)
+    expect(engine.activeChannel?.speedMbps == nil && engine.testBytes["ssid:Network A"] == 1024, "late speed result is only billed to original connection")
+    await engine.runProbeCycle(forceSpeedtest: true)
+    try? await Task.sleep(nanoseconds: 500_000_000)
+    await engine.runProbeCycle(forceSpeedtest: false)
+    expect(engine.activeChannel?.speedHistory.count == 1 && engine.activeChannel?.speedMbps == 20, "only actual downloads create speed points")
+    engine.setSleeping(true)
+    let samples = engine.activeChannel?.history.count
+    await engine.runProbeCycle(forceSpeedtest: true)
+    expect(!engine.isRunningSpeedtest && engine.activeChannel?.history.count == samples, "sleep suspends checks")
+    engine.setSleeping(false)
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    expect(engine.activeChannel?.history.count == (samples ?? 0) + 1, "wake refreshes connections")
+    engine.stop()
 }

@@ -3,11 +3,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SDK_PATH="$(xcrun --show-sdk-path)"
-BIN_OUT="/tmp/linkpulse_tests_bin"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+BIN_OUT="$WORK_DIR/linkpulse_tests_bin"
 
 ARCH="$(uname -m)"
 echo "==> Compiling unit tests ($ARCH)..."
-swiftc \
+swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   -target "${ARCH}-apple-macosx12.0" \
   -sdk "$SDK_PATH" \
   -framework AppKit \
@@ -32,4 +34,3 @@ swiftc \
 
 echo "==> Running unit tests..."
 "$BIN_OUT"
-rm -f "$BIN_OUT"

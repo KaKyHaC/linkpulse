@@ -103,6 +103,12 @@ public struct NetworkChannel: Identifiable, Equatable {
     public var lastSpeedTestAt: Date?
     public var lastProbeAt: Date?
     public var history: [ProbeSample]
+    public var speedHistory: [ChartPoint] = []
+
+    var identity: [String?] { [interfaceName, ipAddress, serviceName, gateway, ssid] }
+    func matches(_ item: DiscoveredInterface) -> Bool {
+        identity == [item.interfaceName, item.ipAddress, item.serviceName, item.gateway, item.ssid]
+    }
 
     public var displayName: String {
         if let custom = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
@@ -140,6 +146,18 @@ public struct NetworkChannel: Identifiable, Equatable {
         }
     }
 
+    public var policyKey: String {
+        Self.key(interfaceName: interfaceName, serviceName: serviceName, ssid: ssid)
+    }
+
+    static func key(interfaceName: String, serviceName: String?, ssid: String?) -> String {
+        if let name = ssid, !name.isEmpty { return "ssid:" + name }
+        if let service = serviceName, !service.isEmpty { return "svc:" + service }
+        return "if:" + interfaceName
+    }
+
+    public var icmpUnavailable: Bool { httpOK && avgPingMs == nil && packetLossPct >= 99.9 }
+    public var effectiveLoss: Double { icmpUnavailable ? 0 : packetLossPct }
     public var isSwitchable: Bool {
         if serviceName != nil { return true }
         return gateway != nil
@@ -208,7 +226,25 @@ public enum SettingsPreset: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+public enum MenuMetric: String, Codable {
+    case automatic, score, latency, connection, minimal, combined
+}
+
+public enum RoutingPolicy: String, Codable, CaseIterable {
+    case preferHome, bestQuality, failoverOnly
+}
+
+public struct LinkPolicy: Codable, Equatable {
+    public var allowAutomatic = true
+    public var automaticTests = true
+    public var dailyMiB = 0
+    public var priority = 0
+}
+
 public struct AppSettings: Codable, Equatable {
+    public var menuMetric: MenuMetric = .automatic
+    public var routingPolicy: RoutingPolicy = .preferHome
+    public var links: [String: LinkPolicy] = [:]
     public var language: AppLanguage
     public var homeWiFiSSID: String
     public var speedtestIntervalSec: Int
@@ -276,6 +312,9 @@ public struct AppSettings: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings.default
+        menuMetric = try c.decodeIfPresent(MenuMetric.self, forKey: .menuMetric) ?? .automatic
+        routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .preferHome
+        links = try c.decodeIfPresent([String: LinkPolicy].self, forKey: .links) ?? [:]
         self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? d.language
         self.homeWiFiSSID = try c.decodeIfPresent(String.self, forKey: .homeWiFiSSID) ?? d.homeWiFiSSID
         self.speedtestIntervalSec = try c.decodeIfPresent(Int.self, forKey: .speedtestIntervalSec) ?? d.speedtestIntervalSec
@@ -319,13 +358,13 @@ public struct AppSettings: Codable, Equatable {
 }
 
 public final class SettingsStore {
-    private let defaults = UserDefaults.standard
+    let defaults: UserDefaults
     private let settingsKey = "com.barannik.linkpulse.settings.v1"
     private let originalOrderKey = "com.barannik.linkpulse.originalServiceOrder.v1"
     private let didOverrideRouteKey = "com.barannik.linkpulse.didOverrideDefaultRoute.v1"
     private let originalGatewayKey = "com.barannik.linkpulse.originalDefaultGateway.v1"
 
-    public init() {}
+    public init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
     public func loadSettings() -> AppSettings {
         guard let data = defaults.data(forKey: settingsKey),

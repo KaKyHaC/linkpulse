@@ -6,7 +6,10 @@ public struct SetupGuideView: View {
     public let onBack: () -> Void
     @State private var copiedId: String?
 
-    private let androidInstallCommand = "curl -fsSL https://github.com/s4wbvnny/BetterTether/releases/download/v0.9.3/bettertether-darwin-$(uname -m | sed 's/x86_64/x64/').tar.gz | tar -xz -C /tmp && sudo mkdir -p /usr/local/bin && sudo mv /tmp/bettertether-darwin-* /usr/local/bin/bettertether && sudo chmod +x /usr/local/bin/bettertether && sudo xattr -cr /usr/local/bin/bettertether"
+    private var androidInstallCommand: String {
+        let path = Bundle.main.path(forResource: "setup-android-usb", ofType: "sh") ?? "./scripts/setup-android-usb.sh"
+        return "/bin/bash '" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
     private let androidStartCommand = "sudo nohup bettertether >/tmp/bettertether.log 2>&1 &"
     private let androidStopCommand = "sudo pkill bettertether"
 

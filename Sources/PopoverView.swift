@@ -10,6 +10,8 @@ private enum ChartMetric: String, CaseIterable, Identifiable {
     case score
     case ping
     case speed
+    case loss
+    case jitter
     var id: String { rawValue }
 
     func title(_ l: L10n) -> String {
@@ -17,6 +19,8 @@ private enum ChartMetric: String, CaseIterable, Identifiable {
         case .score: return l.chartScore
         case .ping: return l.chartPing
         case .speed: return l.chartSpeed
+        case .loss: return l.metricLoss
+        case .jitter: return l.t("Jitter", "Джитер")
         }
     }
 }
@@ -98,6 +102,7 @@ public struct PopoverView: View {
     private func dashboardView(_ l: L10n) -> some View {
         VStack(spacing: 10) {
             headerBar(l)
+            readiness(l)
 
             if !engine.isAuthorized {
                 authorizationBanner(l)
@@ -138,6 +143,41 @@ public struct PopoverView: View {
         .padding(14)
     }
 
+    private func readiness(_ l: L10n) -> some View {
+        let now = Date()
+        let ttl = Double(engine.settings.pingIntervalSec * engine.lastBackupMultiplier + 8)
+        let ready = backupChannels.filter {
+            $0.isSwitchable && $0.httpOK && $0.status == .healthy &&
+            engine.settings.links[$0.policyKey]?.allowAutomatic != false &&
+            now.timeIntervalSince($0.lastProbeAt ?? .distantPast) <= ttl
+        }.count
+        let state: (String, Color) = {
+            if engine.isSwitching { return (l.t("Switching…", "Перемикання…"), .blue) }
+            if engine.mode == .locked {
+                return (l.t("Locked", "Зафіксовано") + (engine.lockUntil.map { " · " + Self.timeFormatter.string(from: $0) } ?? ""), .blue)
+            }
+            if engine.mode != .auto || !engine.isAuthorized { return (l.t("Monitoring only", "Лише моніторинг"), .secondary) }
+            guard let active = engine.activeChannel else { return (l.t("No active route", "Немає маршруту"), .orange) }
+            if active.status == .offline && !engine.channels.contains(where: { $0.httpOK }) {
+                return (l.t("Offline", "Немає з’єднання"), .red)
+            }
+            if engine.lastError != nil { return (l.t("Switching needs attention", "Перевірте перемикання"), .orange) }
+            if !active.httpOK { return (l.t("Checking connection", "Перевірка з’єднання"), .orange) }
+            if ready == 0 && backupChannels.contains(where: { $0.isSwitchable && $0.httpOK && $0.status == .degraded }) {
+                return (l.t("Limited backup", "Слабкий резерв"), .orange)
+            }
+            if ready == 0 { return (l.t("No ready backup", "Немає готового резерву"), .orange) }
+            return (l.t("Protected · \(ready) ready", "Захищено · резервів \(ready)"), .green)
+        }()
+        return HStack {
+            Label(state.0, systemImage: "shield").foregroundColor(state.1)
+            Spacer()
+            Button(l.t("Check now", "Перевірити")) { engine.checkBackups() }
+                .disabled(engine.isProbing || engine.isSwitching)
+                .controlSize(.mini)
+        }.font(.system(size: 11, weight: .medium))
+    }
+
     // MARK: - Header
 
     private func headerBar(_ l: L10n) -> some View {
@@ -154,6 +194,11 @@ public struct PopoverView: View {
                     icon: "lock.fill",
                     tooltip: l.tooltipLock
                 )
+                .contextMenu {
+                    ForEach([15, 30, 60, 120], id: \.self) { minutes in
+                        Button("\(minutes) " + l.t("min", "хв")) { engine.setMode(.locked, minutes: minutes) }
+                    }
+                }
                 modeIconButton(
                     targetMode: .paused,
                     icon: "pause.fill",
@@ -187,6 +232,7 @@ public struct PopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(engine.isRunningSpeedtest || engine.isSwitching)
                     .help(l.tooltipSpeedtest)
 
                     Button(action: { tab = .guide }) {
@@ -256,7 +302,7 @@ public struct PopoverView: View {
 
     private func heroCard(_ ch: NetworkChannel, l: L10n) -> some View {
         let color = HealthColor.swiftUIColor(score: ch.score, status: ch.status)
-        let chartPoints: [ChartPoint] = ch.history.compactMap { sample in
+        let chartPoints: [ChartPoint] = chartMetric == .speed ? ch.speedHistory : ch.history.compactMap { sample in
             switch chartMetric {
             case .score:
                 return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: Double(sample.score))
@@ -264,8 +310,13 @@ public struct PopoverView: View {
                 guard let v = sample.avgPingMs else { return nil }
                 return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: v)
             case .speed:
-                guard let v = sample.speedMbps else { return nil }
-                return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: v)
+                return nil
+            case .loss:
+                guard sample.avgPingMs != nil || !sample.httpOK else { return nil }
+                return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: sample.packetLossPct)
+            case .jitter:
+                guard let jitter = sample.jitterMs else { return nil }
+                return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: jitter)
             }
         }
         let chartUnit: String = {
@@ -273,6 +324,8 @@ public struct PopoverView: View {
             case .score: return ""
             case .ping: return l.unitMs
             case .speed: return l.unitMbps
+            case .loss: return "%"
+            case .jitter: return l.unitMs
             }
         }()
 
@@ -373,13 +426,13 @@ public struct PopoverView: View {
                 )
                 metricBox(
                     title: l.metricLoss,
-                    value: "\(Int(ch.packetLossPct.rounded()))%",
+                    value: ch.icmpUnavailable ? "—" : "\(Int(ch.packetLossPct.rounded()))%",
                     icon: "exclamationmark.triangle"
                 )
             }
 
             HStack {
-                Text(l.graphLabel)
+                Text(chartPoints.first.map { Self.timeFormatter.string(from: $0.timestamp) } ?? l.graphLabel)
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundColor(.secondary)
                 Spacer()
@@ -389,19 +442,26 @@ public struct PopoverView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 192)
+                .frame(width: 270)
                 .labelsHidden()
             }
 
             SparklineView(
                 points: chartPoints,
-                isLowerBetter: chartMetric == .ping,
+                isLowerBetter: [.ping, .loss, .jitter].contains(chartMetric),
                 unitSuffix: chartUnit,
                 isSpeedUnit: chartMetric == .speed,
                 fallbackColor: color,
                 fixedBounds: chartMetric == .score ? (0.0, 100.0) : nil,
                 l10n: l
             )
+            HStack {
+                if ch.icmpUnavailable { Text(l.t("ICMP unavailable", "ICMP недоступний")) }
+                Spacer()
+                if let date = ch.lastSpeedTestAt {
+                    Text(l.t("Speed tested", "Тест швидкості") + " · " + Self.timeFormatter.string(from: date))
+                }
+            }.font(.system(size: 10)).foregroundColor(.secondary)
         }
         .padding(12)
         .background(Color.primary.opacity(0.06))
@@ -454,7 +514,7 @@ public struct PopoverView: View {
                 }
 
                 Spacer()
-                if engine.isProbing {
+                if engine.isProbing || engine.isRunningSpeedtest {
                     Text(engine.isRunningSpeedtest ? l.speedTestRunning : l.probingRunning)
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
@@ -497,9 +557,12 @@ public struct PopoverView: View {
                             .background(color.opacity(0.18))
                             .foregroundColor(color)
                             .cornerRadius(4)
+                        if let date = ch.lastProbeAt {
+                            Text(Self.timeFormatter.string(from: date)).font(.system(size: 10)).foregroundColor(.secondary)
+                        }
                     }
 
-                    Text("\(formatSpeed(ch.speedMbps, unit: l.unitMbps))  •  \(ch.avgPingMs.map { "\(Int($0.rounded())) \(l.unitMs)" } ?? "—")  •  \(l.lossSummary(Int(ch.packetLossPct.rounded())))")
+                    Text("\(formatSpeed(ch.speedMbps, unit: l.unitMbps))  •  \(ch.avgPingMs.map { "\(Int($0.rounded())) \(l.unitMs)" } ?? "—")  •  \(ch.icmpUnavailable ? "ICMP —" : l.lossSummary(Int(ch.packetLossPct.rounded())))")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                 }
@@ -528,6 +591,7 @@ public struct PopoverView: View {
                     Button(l.selectButton) {
                         engine.switchManually(to: ch.interfaceName)
                     }
+                    .disabled(engine.mode == .locked || engine.isSwitching || !engine.isAuthorized)
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
@@ -641,24 +705,13 @@ public struct PopoverView: View {
     // MARK: - Footer
 
     private func footerBar(_ l: L10n) -> some View {
-        Button(action: onQuitAndRestore) {
-            HStack(spacing: 6) {
-                Image(systemName: "power")
-                    .font(.system(size: 12, weight: .semibold))
-                Text(l.quitAndRestore)
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .foregroundColor(.red)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(Color.red.opacity(0.15))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.red.opacity(0.45), lineWidth: 1)
-            )
-            .cornerRadius(8)
-        }
-        .buttonStyle(.plain)
+        HStack {
+            Text(l.t("Tests today", "Тести сьогодні") + String(format: " · %.1f MiB", Double(engine.testBytes.values.reduce(0,+)) / 1048576))
+            Spacer()
+            Button(action: onQuitAndRestore) {
+                Label(l.quitAndRestore, systemImage: "power")
+            }.buttonStyle(.plain)
+        }.font(.system(size: 10.5)).foregroundColor(.secondary)
     }
 
     // MARK: - Helpers

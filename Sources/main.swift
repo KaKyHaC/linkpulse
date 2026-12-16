@@ -89,9 +89,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         self.panel = p
 
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(waking), name: NSWorkspace.didWakeNotification, object: nil)
         bindStatusItem()
         engine.start()
     }
+
+    @MainActor @objc private func sleeping(_ note: Notification) { engine.setSleeping(true) }
+    @MainActor @objc private func waking(_ note: Notification) { engine.setSleeping(false) }
 
     @MainActor
     func applicationWillTerminate(_ notification: Notification) {
@@ -186,7 +192,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         closePanel()
         pulseTimer?.invalidate()
         pulseTimer = nil
-        engine.shutdownAndRestore()
         NSApp.terminate(nil)
     }
 
@@ -213,7 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if active {
             if pulseTimer == nil {
                 pulseFrameIndex = 0
-                pulseTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+                pulseTimer = Timer.scheduledTimer(withTimeInterval: ProcessInfo.processInfo.isLowPowerModeEnabled ? 0.3 : 0.12, repeats: true) { [weak self] _ in
                     Task { @MainActor [weak self] in
                         guard let self = self else { return }
                         self.pulseFrameIndex = (self.pulseFrameIndex + 1) % self.pulseFrameCount
@@ -247,28 +252,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem?.button else { return }
         guard let active = engine.activeChannel else {
             button.title = " LinkPulse"
+            button.toolTip = nil
             return
         }
 
         let lockSuffix = (engine.mode == .locked) ? " 🔒" : (engine.mode == .paused ? " ⏸" : "")
-        let metricStr: String = {
-            if let sp = active.speedMbps {
-                if sp < 1.0 { return String(format: " %.1fM", sp) }
-                return String(format: " %.0fM", sp)
-            }
-            if let ping = active.avgPingMs {
-                return " \(Int(ping.rounded()))ms"
-            }
-            return " —"
-        }()
-
-        let text: String
-        if engine.settings.compactMenuBar {
-            text = "\(metricStr)\(lockSuffix)"
-        } else {
-            text = " \(active.menuBarShortName)\(metricStr)\(lockSuffix)"
+        let speed = active.speedMbps.map { String(format: $0 < 1 ? "%.1fM" : "%.0fM", $0) }
+        let ping = active.avgPingMs.map { "\(Int($0.rounded()))ms" }
+        let metric: String
+        switch engine.settings.menuMetric {
+        case .automatic: metric = speed ?? ping ?? "—"
+        case .score: metric = String(active.score)
+        case .latency: metric = ping ?? "—"
+        case .connection: metric = active.menuBarShortName
+        case .minimal: metric = ""
+        case .combined: metric = (speed ?? "—") + " · " + (ping ?? "—")
         }
-
+        let includeName = !engine.settings.compactMenuBar && ![MenuMetric.minimal, .connection].contains(engine.settings.menuMetric)
+        let text = (includeName ? " " + active.menuBarShortName : "") + (metric.isEmpty ? "" : " " + metric) + lockSuffix
+        button.toolTip = active.displayName + " · " + (speed ?? "—") + " · " + (ping ?? "—")
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
         button.attributedTitle = NSAttributedString(string: text, attributes: [.font: font])
     }

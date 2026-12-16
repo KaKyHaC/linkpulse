@@ -5,8 +5,8 @@
 <h1 align="center">LinkPulse</h1>
 
 <p align="center">
-  <strong>Zero-drop multi-link internet failover &amp; live telemetry for macOS Menu Bar.</strong><br/>
-  Built for blackouts, overloaded cell towers, and unstable ISPs — keeps your calls and work online by monitoring Wi-Fi, iPhone USB, and Android USB in parallel.
+  <strong>Multi-link internet failover &amp; live telemetry for the macOS menu bar.</strong><br/>
+  Built for blackouts, overloaded cell towers, and unstable ISPs — monitors Wi-Fi, iPhone USB, and Android USB in parallel.
 </p>
 
 <p align="center">
@@ -40,27 +40,34 @@
 
 A single Wi-Fi chip on a MacBook cannot test another Wi-Fi network without disconnecting you for 10–15 seconds. However, when you plug in a smartphone over USB alongside Wi-Fi (or two smartphones simultaneously), macOS creates **independent network interfaces** (`en0`, `en5`, `feth0`).
 
-**LinkPulse** binds lightweight probes directly to each interface (`ping -b <iface>` and `curl --interface <iface>` via DNS-over-HTTPS) so it measures real latency, packet loss, and download throughput **in parallel without ever dropping your active connection** — even if your router's ISP or DNS is completely dead.
+LinkPulse checks each available IPv4 connection independently. It sends ICMP probes to the configured host and binds HTTPS checks to the selected interface using Network.framework or curl. It tries Cloudflare first and confirms failures through Google Public DNS. Automatic switching requires permission to change the macOS service order or the default IPv4 route.
 
-When your active link degrades or drops, LinkPulse switches macOS system-wide routing (`networksetup -ordernetworkservices` / `route`) in under a second so **all apps** — browsers, Zoom/Meet, Telegram, terminals, and IDEs — stay online. When power returns and your Home Wi-Fi recovers, it fails back automatically and restores your original network order cleanly on quit.
+Changing networks can change your public IP. Calls, SSH sessions and VPNs may reconnect. Detection time depends on the polling interval, timeouts and the availability of a working backup. IPv6-only networks are outside the current scope.
 
----
+## Choosing a policy
 
-## Key Features
+| Policy | Behaviour |
+|---|---|
+| Prefer home Wi-Fi (default) | Keep a qualifying home connection. Return after three fresh qualifying checks. A known speed below 3 Mbps blocks priority return. |
+| Best quality | Compare all eligible connections without giving a home network special treatment. |
+| Failover only | Switch automatically only after a confirmed problem. Use Select to return manually. |
 
-- **Zero-Disconnect Parallel Probing:** Tests every active IPv4 interface simultaneously without interrupting your active calls or downloads.
-- **0–100 Comfort Score:** Combines logarithmic download speed (`45 + 38 × log10(Mbps)`) with penalties for packet loss (`−2.5` per `%`), high ping (`> 60 ms`), jitter (`> 20 ms`), and HTTPS timeouts.
-- **Continuous Health Gradient & Animated Radar:** Smooth RGB color interpolation from red (`0`) through amber (`60`) to emerald-cyan (`100`), with an animated radar ring in the Menu Bar and channel cards while probing.
-- **Interactive Telemetry Chart:** Switch between **Score** (0–100 default), **Ping** (ms), and **Speed** (Mbps) with dashed gridlines, Y-axis scale, average line, multi-color curve, and a live hover crosshair.
-- **Adaptive Backup Polling:** Automatically polls backup links **4× less often** while the primary channel is healthy (`≥ 70` score, `< 5%` loss) to save battery and mobile data, ramping back up immediately if quality dips.
-- **Anti-Flap & 3 Modes:**
-  - **Auto (`↻`):** Emergency failover (~10s, 15s anti-ping-pong cooldown) + smooth upgrade (4 consistent cycles + 45s cooldown).
-  - **Lock (`🔒`):** Freezes the current link during important calls while continuing background monitoring.
-  - **Pause (`⏸`):** Monitoring and manual 1-click switching only.
-- **Home Wi-Fi Priority Failback (`🏠`):** Automatically switches back to your starred Home Wi-Fi and sends a macOS notification as soon as stable internet returns.
-- **Clean Restore on Quit:** Snapshots your original macOS service order and restores it synchronously when clicking **Quit & Restore Wi-Fi**.
-- **Bilingual UI:** Instant live switching between **English** (default) and **Українська** in Settings.
-- **Flexible Settings & 1-Click Presets:** Choose **Eco**, **Balanced**, or **Max**, or customize speedtest interval, payload size (`256 KB – 2 MB`), ping interval (`3s – 15s`), packet count, target host, loss threshold, and cooldown.
+Emergency switching requires two bad checks and a fresh HTTPS-confirmed alternative. The second check polls all connections. Emergency changes have a 15-second cooldown. Quality upgrades require four fresh superior measurements and respect a separate cooldown (45 seconds by default). When several emergency backups qualify, higher priority wins, then higher score.
+
+- **Auto** uses the selected policy. **Lock** prevents manual and automatic switches by LinkPulse. Right-click the lock for a timer. **Pause** leaves monitoring and manual switching available.
+- **Check now** refreshes health for all connections. The lightning button requests a speed test on all channels. Speed tests run independently of routing decisions.
+- **Protected** indicates a recently healthy eligible backup with automatic switching enabled. The system may still reject a change. LinkPulse checks the resulting default IPv4 interface before recording a confirmed switch.
+- **Quit & Restore Network** attempts to restore settings changed by LinkPulse. The app retries pending recovery on startup and respects external reordering. Legacy snapshots without an ownership marker are discarded.
+
+Settings also offer six menu bar layouts and an optional login item on macOS 13 and later. The telemetry chart shows Score, Ping, Speed, Loss and Jitter. The loss chart shows individual probes, while the summary uses recent measurements.
+
+## Monitoring and data use
+
+Health checks average recent packet loss over up to ten prior measurements within 45 seconds. Complete loss is evaluated immediately. When HTTPS works without ping replies, the dashboard marks ICMP unavailable and uses HTTPS timing. Backup checks slow down up to fourfold while the primary is healthy.
+
+Use Settings → Connections to adjust emergency priority, automatic selection, scheduled downloads and the per-connection daily download budget. Manual mode suppresses all scheduled speed tests, including startup and reconnection. Explicit manual tests override the budget. Counters record measured download payload in MiB, excluding TLS, DNS, health checks and application traffic. They reset at local midnight on the next cycle.
+
+Low Power Mode reduces the ping count and suppresses scheduled speed tests. Inbound traffic of at least 10 Mbps can defer scheduled downloads. Speed history contains actual measurements. Separate timestamps show the last speed test and backup health checks.
 
 ---
 
@@ -111,15 +118,15 @@ LinkPulse will automatically discover the new interface (`feth0`) and monitor it
 
 ## Security & Permissions
 
-To switch macOS network priority silently without prompting for your password on every failover, LinkPulse offers a one-time **Allow** button that installs a tightly scoped `/etc/sudoers.d/linkpulse` rule (validated with `visudo -cf` before installation):
+To switch macOS network priority silently without prompting for your password on every failover, LinkPulse offers a one-time **Allow** button that installs a user-wide `/etc/sudoers.d/linkpulse` rule (validated with `visudo -cf` before installation):
 
 ```text
-<username> ALL=(root) NOPASSWD: /usr/sbin/networksetup -ordernetworkservices *, /sbin/route -n change default *, /sbin/route -n add default *, /sbin/route -n delete default *
+<username> ALL=(root) NOPASSWD: /usr/sbin/networksetup -ordernetworkservices *, /sbin/route -n change default *
 ```
 
-You can remove this rule in 1 click anytime from **Settings → Remove system rule**.
+Existing installations retain the previous rule until you remove it and grant access again. You can remove this rule in 1 click anytime from **Settings → Remove system rule**.
 
-> **Trade-off note:** Because LinkPulse is distributed as an ad-hoc signed app (without an Apple Developer ID / `SMAppService` privileged XPC helper), this `sudoers` rule allows your local user account to run `networksetup -ordernetworkservices` and `route -n ... default` without a password prompt. On a single-user Mac this is a practical trade-off; on shared machines, remove the rule when not needed.
+> **Trade-off note:** Because LinkPulse is distributed as an ad-hoc signed app (without an Apple Developer ID / `SMAppService` privileged XPC helper), this `sudoers` rule allows your local user account to run `networksetup -ordernetworkservices` and `route -n change default` without a password prompt. On a single-user Mac this is a practical trade-off; on shared machines, remove the rule when not needed.
 
 ---
 

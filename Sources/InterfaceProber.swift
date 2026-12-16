@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 public struct PingStats: Equatable {
     public let transmitted: Int
@@ -23,7 +24,12 @@ public struct SpeedProbeResult: Equatable {
     public let bytesDownloaded: Double
 }
 
-public actor InterfaceProber {
+protocol ChannelProbing: Sendable {
+    func probeHealth(interface: String, targetHost: String, packetCount: Int) async -> HealthProbeResult
+    func probeSpeed(interface: String, sizeKB: Int) async -> SpeedProbeResult
+}
+
+public actor InterfaceProber: ChannelProbing {
     private var cachedCloudflareSpeedIP: [String: (ip: String, expiresAt: Date)] = [:]
     private let fallbackCloudflareIP = "162.159.140.220"
 
@@ -36,37 +42,50 @@ public actor InterfaceProber {
     ) async -> HealthProbeResult {
         let safeHost = Self.sanitizedPingHost(targetHost)
         let safeCount = max(2, min(10, packetCount))
-        let pingTimeout = Double(safeCount) * 0.6 + 3.5
+        let pingTimeout = Double(safeCount) * 0.25 + 2.0
 
         async let pingTask = ShellRunner.run(
             executable: "/sbin/ping",
-            arguments: ["-b", interface, "-c", "\(safeCount)", "-i", "0.25", "-W", "1200", safeHost],
+            arguments: ["-n", "-b", interface, "-c", "\(safeCount)", "-i", "0.25", "-W", "1200", safeHost],
             timeout: pingTimeout
         )
-        async let curlTask = ShellRunner.run(
-            executable: "/usr/bin/curl",
-            arguments: [
-                "--interface", interface,
-                "-4",
-                "-s",
-                "-o", "/dev/null",
-                "--max-time", "6",
-                "-w", "%{http_code} %{time_starttransfer}",
-                "https://1.1.1.1/cdn-cgi/trace"
-            ],
-            timeout: 7.5
-        )
-
-        let (pingRes, curlRes) = await (pingTask, curlTask)
+        async let web = checkHTTPS(interface)
+        let (pingRes, curlStats) = await (pingTask, web)
         let pingStats = Self.parsePingOutput(pingRes.stdout)
-        let curlStats = Self.parseCurlTrace(curlRes.stdout)
-
         return HealthProbeResult(
             interfaceName: interface,
             ping: pingStats,
             httpOK: curlStats.httpOK,
             ttfbMs: curlStats.ttfbMs
         )
+    }
+
+    private lazy var paths: NWPathMonitor = {
+        let monitor = NWPathMonitor()
+        monitor.start(queue: DispatchQueue(label: "LinkPulse.paths", qos: .utility))
+        return monitor
+    }()
+
+    private func checkHTTPS(_ interface: String) async -> (httpOK: Bool, ttfbMs: Double?) {
+        if let device = paths.currentPath.availableInterfaces.first(where: { $0.name == interface }) {
+            let request = BoundHTTPS(device)
+            if let ms = await request.measure() { return (true, ms) }
+        } else {
+            // Some USB bridges are not advertised by NWPathMonitor.
+            let result = await ShellRunner.run(executable: "/usr/bin/curl", arguments: [
+                "-q", "--interface", interface, "-4", "-s", "-o", "/dev/null", "--max-time", "2",
+                "-w", "%{http_code} %{time_starttransfer}", "https://1.1.1.1/cdn-cgi/trace"
+            ], timeout: 3)
+            let trace = Self.parseCurlTrace(result.stdout)
+            if trace.httpOK { return trace }
+        }
+        guard !Task.isCancelled else { return (false, nil) }
+        let fallback = await ShellRunner.run(executable: "/usr/bin/curl", arguments: [
+            "-q", "--interface", interface, "-4", "-s", "-o", "/dev/null",
+            "--resolve", "dns.google:443:8.8.8.8", "--max-time", "2",
+            "-w", "%{http_code} %{time_starttransfer}", "https://dns.google/resolve?name=example.com&type=A"
+        ], timeout: 3)
+        return Self.parseCurlTrace(fallback.stdout)
     }
 
     public func probeSpeed(interface: String, sizeKB: Int = 512) async -> SpeedProbeResult {
@@ -78,7 +97,7 @@ public actor InterfaceProber {
         let res = await ShellRunner.run(
             executable: "/usr/bin/curl",
             arguments: [
-                "--interface", interface,
+                "-q", "--interface", interface,
                 "-4",
                 "-s",
                 "-o", "/dev/null",
@@ -115,7 +134,7 @@ public actor InterfaceProber {
         let res = await ShellRunner.run(
             executable: "/usr/bin/curl",
             arguments: [
-                "--interface", interface,
+                "-q", "--interface", interface,
                 "-4",
                 "-s",
                 "--max-time", "3",
@@ -206,7 +225,7 @@ public actor InterfaceProber {
               let ttfbSec = Double(parts[1].replacingOccurrences(of: ",", with: ".")) else {
             return (false, nil)
         }
-        let ok = (200...399).contains(code)
+        let ok = (200...299).contains(code)
         return (ok, ok ? ttfbSec * 1000.0 : nil)
     }
 
@@ -230,7 +249,8 @@ public actor InterfaceProber {
         jitterMs: Double?,
         packetLossPct: Double,
         httpOK: Bool,
-        speedMbps: Double?
+        speedMbps: Double?,
+        ttfbMs: Double? = nil
     ) -> Int {
         if !httpOK && packetLossPct >= 99.9 {
             return 0
@@ -251,9 +271,10 @@ public actor InterfaceProber {
             baseScore = 35.0
         }
 
-        let lossPenalty = packetLossPct * 2.5
+        let noICMP = httpOK && avgPingMs == nil && packetLossPct >= 99.9
+        let lossPenalty = noICMP ? 0 : packetLossPct * 2.5
         let pingPenalty: Double = {
-            guard let ping = avgPingMs else { return 25.0 }
+            guard let ping = avgPingMs else { return min(20, (ttfbMs ?? 300) / 30) }
             if ping <= 60 { return 0.0 }
             return min(25.0, (ping - 60.0) / 12.0)
         }()
@@ -268,16 +289,86 @@ public actor InterfaceProber {
         if !httpOK && avgPingMs != nil && packetLossPct < 50.0 {
             raw = max(10.0, raw)
         }
-        return Int(max(0, min(100, raw.rounded())))
+        return Int(max(httpOK ? 1 : 0, min(100, raw.rounded())))
     }
 
     nonisolated public static func classifyStatus(score: Int, httpOK: Bool, packetLossPct: Double, avgPingMs: Double? = 0) -> ChannelStatus {
-        if (!httpOK && packetLossPct >= 99.9) || (!httpOK && avgPingMs == nil) || score == 0 {
+        if (!httpOK && packetLossPct >= 99.9) || (!httpOK && avgPingMs == nil) {
             return .offline
         }
-        if !httpOK || packetLossPct >= 10.0 || score < 45 {
+        if !httpOK || (avgPingMs != nil && packetLossPct >= 10.0) || score < 45 {
             return .degraded
         }
         return .healthy
+    }
+}
+
+// Each request owns a serial queue. Timeout, cancellation and callbacks all
+// finish on that queue so a late TLS callback cannot resume a second time.
+private final class BoundHTTPS: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "LinkPulse.https", qos: .utility)
+    private let connection: NWConnection
+    private var pending: CheckedContinuation<Double?, Never>?
+    private var cancelled = false
+    private var started = DispatchTime.now()
+    private var prefix = Data()
+
+    init(_ device: NWInterface) {
+        let parameters = NWParameters.tls
+        parameters.requiredInterface = device
+        connection = NWConnection(host: "1.1.1.1", port: 443, using: parameters)
+    }
+
+    func measure() async -> Double? {
+        await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    self.pending = continuation
+                    guard !self.cancelled else { self.finish(false); return }
+                    self.started = .now()
+                    self.connection.stateUpdateHandler = { state in
+                        switch state {
+                        case .ready:
+                            let request = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"
+                            self.connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
+                                if error != nil { self.finish(false) } else { self.readStatus() }
+                            })
+                        case .failed, .cancelled: self.finish(false)
+                        default: break
+                        }
+                    }
+                    self.connection.start(queue: self.queue)
+                    self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in self?.finish(false) }
+                }
+            }
+        }, onCancel: {
+            self.queue.async {
+                self.cancelled = true
+                self.finish(false)
+            }
+        })
+    }
+
+    private func readStatus() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 512) { data, _, done, error in
+            if let bytes = data { self.prefix.append(bytes) }
+            if let end = self.prefix.firstIndex(of: 10) {
+                let line = String(decoding: self.prefix[..<end], as: UTF8.self)
+                self.finish(line.hasPrefix("HTTP/1.1 200 ") || line.hasPrefix("HTTP/1.0 200 "))
+            } else if error != nil || done || self.prefix.count >= 512 {
+                self.finish(false)
+            } else {
+                self.readStatus()
+            }
+        }
+    }
+
+    private func finish(_ ok: Bool) {
+        guard let continuation = pending else { return }
+        pending = nil
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+        let elapsed = DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds
+        continuation.resume(returning: ok ? Double(elapsed) / 1_000_000 : nil)
     }
 }

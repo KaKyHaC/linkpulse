@@ -12,7 +12,15 @@ public final class RouteSwitcher {
     private let authLock = NSLock()
     private var cachedAuthorized: Bool?
 
-    public init(settingsStore: SettingsStore) {
+    private let queue = DispatchQueue(label: "LinkPulse.routes", qos: .userInitiated)
+    typealias Command = (String, [String], TimeInterval) -> CommandResult
+    private let run: Command
+    private let expectedOrder = "LinkPulse.appliedOrder"
+    private let expectedGateway = "LinkPulse.appliedGateway"
+    private var closing = false
+
+    init(settingsStore: SettingsStore, run: @escaping Command = ShellRunner.runSync) {
+        self.run = run
         self.settingsStore = settingsStore
     }
 
@@ -28,11 +36,7 @@ public final class RouteSwitcher {
 
     @discardableResult
     public func refreshAuthorization() -> Bool {
-        let res = ShellRunner.runSync(
-            executable: "/usr/bin/sudo",
-            arguments: ["-n", "-l", "/usr/sbin/networksetup"],
-            timeout: 2.0
-        )
+        let res = run("/usr/bin/sudo", ["-n", "-l", "/usr/sbin/networksetup", "-ordernetworkservices", "Wi-Fi"], 2)
         let ok = res.exitCode == 0
         authLock.lock()
         cachedAuthorized = ok
@@ -48,7 +52,7 @@ public final class RouteSwitcher {
 
     public func installSudoersRule() async -> Bool {
         let username = NSUserName()
-        let ruleLine = "\(username) ALL=(root) NOPASSWD: /usr/sbin/networksetup -ordernetworkservices *, /sbin/route -n change default *, /sbin/route -n add default *, /sbin/route -n delete default *"
+        let ruleLine = "\(username) ALL=(root) NOPASSWD: /usr/sbin/networksetup -ordernetworkservices *, /sbin/route -n change default *"
         let script = """
         set -e
         TMP_FILE="$(mktemp /tmp/linkpulse_sudoers.XXXXXX)"
@@ -88,176 +92,152 @@ public final class RouteSwitcher {
         return osa.exitCode == 0
     }
 
-    public func snapshotOriginalOrderIfNeeded(_ currentOrder: [String]) {
-        if settingsStore.loadOriginalServiceOrder() == nil, !currentOrder.isEmpty {
-            settingsStore.saveOriginalServiceOrder(currentOrder)
+    private func services() -> [String]? {
+        let result = run("/usr/sbin/networksetup", ["-listnetworkserviceorder"], 3)
+        guard result.exitCode == 0 else { return nil }
+        let names = NetworkDiscovery.parseNetworkServiceOrder(result.stdout).filter(\.isEnabled).map(\.name)
+        return names.isEmpty ? nil : names
+    }
+
+    private func route() -> (device: String, gateway: String)? {
+        let result = run("/usr/sbin/netstat", ["-rn", "-f", "inet"], 3)
+        guard result.exitCode == 0 else { return nil }
+        let routing = NetworkDiscovery.parseRoutingGateways(result.stdout)
+        guard let device = routing.defaultInterface, let gw = routing.gatewaysByInterface[device] else { return nil }
+        return (device, gw)
+    }
+
+    private func verify(_ condition: () -> Bool) -> Bool {
+        for index in 0..<6 {
+            if index > 0 { Thread.sleep(forTimeInterval: 0.2) }
+            if condition() { return true }
+        }
+        return false
+    }
+
+    private func reorder(_ order: [String]) -> CommandResult {
+        run("/usr/bin/sudo", ["-n", "/usr/sbin/networksetup", "-ordernetworkservices"] + order, 6)
+    }
+
+    private func changeGateway(_ gateway: String) -> CommandResult {
+        run("/usr/bin/sudo", ["-n", "/sbin/route", "-n", "change", "default", gateway], 3)
+    }
+
+    func switchTo(channel: NetworkChannel) async -> SwitchOutcome {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: self.apply(channel))
+            }
         }
     }
 
-    public func switchTo(
-        channel: NetworkChannel,
-        allChannels: [NetworkChannel],
-        allEnabledServiceNames: [String]
-    ) async -> SwitchOutcome {
-        guard isAuthorized() else {
-            return .needsAuthorization
-        }
-
-        snapshotOriginalOrderIfNeeded(allEnabledServiceNames)
-
-        if let targetService = channel.serviceName {
-            var newOrder = [targetService]
-            for svc in allEnabledServiceNames where svc != targetService {
-                newOrder.append(svc)
-            }
-            let res = await ShellRunner.run(
-                executable: "/usr/bin/sudo",
-                arguments: ["-n", "/usr/sbin/networksetup", "-ordernetworkservices"] + newOrder,
-                timeout: 6.0
-            )
-            if res.exitCode == 0 {
-                if settingsStore.loadDidOverrideDefaultRoute() {
-                    if let gw = channel.gateway {
-                        _ = await ShellRunner.run(
-                            executable: "/usr/bin/sudo",
-                            arguments: ["-n", "/sbin/route", "-n", "change", "default", gw],
-                            timeout: 3.0
-                        )
-                    }
-                    settingsStore.saveDidOverrideDefaultRoute(false)
+    // All mutations and restoration share the same serial queue, including termination.
+    private func apply(_ channel: NetworkChannel) -> SwitchOutcome {
+        guard !closing, isAuthorized() else { return .needsAuthorization }
+        let defaults = settingsStore.defaults
+        let result: CommandResult
+        if let target = channel.serviceName {
+            guard let current = services(), current.contains(target) else { return .failed("Network service unavailable") }
+            let next = [target] + current.filter { $0 != target }
+            if current != next {
+                if defaults.stringArray(forKey: expectedOrder) != current || settingsStore.loadOriginalServiceOrder() == nil {
+                    settingsStore.saveOriginalServiceOrder(current)
                 }
-                return .success
+                defaults.set(next, forKey: expectedOrder)
+                result = reorder(next)
+                guard result.exitCode == 0 else {
+                    if services() == current { defaults.set(current, forKey: expectedOrder) }
+                    return failure(result)
+                }
             }
-            if Self.isSudoAuthFailure(res.stderr) {
-                invalidateAuthorizationCache()
-                return .needsAuthorization
+            if settingsStore.loadDidOverrideDefaultRoute(), route()?.device != channel.interfaceName {
+                guard let gateway = channel.gateway else {
+                    _ = restore()
+                    return .failed("Missing gateway")
+                }
+                let change = changeGateway(gateway)
+                guard change.exitCode == 0 else {
+                    _ = restore()
+                    return failure(change)
+                }
             }
-            return .failed(res.stderr.isEmpty ? "networksetup exit \(res.exitCode)" : res.stderr)
-        }
-
-        // Unmanaged user-space interface (e.g., TetherKit / androidtether feth*)
-        guard let targetGateway = channel.gateway else {
-            return .failed("No gateway for \(channel.interfaceName)")
-        }
-
-        if settingsStore.loadOriginalDefaultGateway() == nil {
-            let fallbackGateway = allChannels
-                .first(where: { $0.isActive && $0.serviceName != nil && $0.gateway != nil })?.gateway
-                ?? allChannels.first(where: { $0.serviceName != nil && $0.gateway != nil })?.gateway
-            if let gw = fallbackGateway {
-                settingsStore.saveOriginalDefaultGateway(gw)
+        } else {
+            guard let gateway = channel.gateway, let current = route() else { return .failed("Missing IPv4 gateway") }
+            if current.device == channel.interfaceName { return .success }
+            if !settingsStore.loadDidOverrideDefaultRoute() || defaults.string(forKey: expectedGateway) != current.gateway {
+                settingsStore.saveOriginalDefaultGateway(current.gateway)
             }
-        }
-        settingsStore.saveDidOverrideDefaultRoute(true)
-
-        // Ensure other interfaces keep scoped default routes so parallel probing continues uninterrupted
-        for other in allChannels where other.interfaceName != channel.interfaceName {
-            if let gw = other.gateway {
-                _ = await ShellRunner.run(
-                    executable: "/usr/bin/sudo",
-                    arguments: ["-n", "/sbin/route", "-n", "add", "default", gw, "-ifscope", other.interfaceName],
-                    timeout: 3.0
-                )
+            defaults.set(gateway, forKey: expectedGateway)
+            settingsStore.saveDidOverrideDefaultRoute(true)
+            result = changeGateway(gateway)
+            guard result.exitCode == 0 else {
+                if route()?.gateway == current.gateway { defaults.set(current.gateway, forKey: expectedGateway) }
+                return failure(result)
             }
         }
-
-        let changeRes = await ShellRunner.run(
-            executable: "/usr/bin/sudo",
-            arguments: ["-n", "/sbin/route", "-n", "change", "default", targetGateway],
-            timeout: 3.0
-        )
-        if changeRes.exitCode == 0 {
-            return .success
+        guard verify({ route()?.device == channel.interfaceName }) else {
+            _ = restore()
+            return .failed("IPv4 route not confirmed · \(channel.interfaceName)")
         }
-        if Self.isSudoAuthFailure(changeRes.stderr) {
+        if channel.serviceName != nil { clearGateway() }
+        return .success
+    }
+
+    private func failure(_ result: CommandResult) -> SwitchOutcome {
+        let text = result.stderr.lowercased()
+        if text.contains("password is required") || text.contains("not allowed") {
             invalidateAuthorizationCache()
             return .needsAuthorization
         }
-
-        _ = await ShellRunner.run(
-            executable: "/usr/bin/sudo",
-            arguments: ["-n", "/sbin/route", "-n", "delete", "default"],
-            timeout: 3.0
-        )
-        let addRes = await ShellRunner.run(
-            executable: "/usr/bin/sudo",
-            arguments: ["-n", "/sbin/route", "-n", "add", "default", targetGateway],
-            timeout: 3.0
-        )
-        if addRes.exitCode == 0 {
-            return .success
-        }
-        if Self.isSudoAuthFailure(addRes.stderr) {
-            invalidateAuthorizationCache()
-            return .needsAuthorization
-        }
-        return .failed(addRes.stderr)
+        return .failed(result.stderr.isEmpty ? "Network command failed (\(result.exitCode))" : result.stderr)
     }
 
-    private static func isSudoAuthFailure(_ stderr: String) -> Bool {
-        let lower = stderr.lowercased()
-        return lower.contains("password is required") || lower.contains("not allowed")
-    }
-
-    public func restoreOriginalOrderSync() {
-        let original = settingsStore.loadOriginalServiceOrder()
-        let didOverrideRoute = settingsStore.loadDidOverrideDefaultRoute()
-        guard (original != nil && !original!.isEmpty) || didOverrideRoute else {
-            return
-        }
-        guard isAuthorized() else { return }
-
-        let listRes = ShellRunner.runSync(
-            executable: "/usr/sbin/networksetup",
-            arguments: ["-listnetworkserviceorder"],
-            timeout: 3.0
-        )
-        let parsedServices = NetworkDiscovery.parseNetworkServiceOrder(listRes.stdout)
-            .filter { $0.isEnabled }
-        let currentEnabled = Set(parsedServices.map { $0.name })
-
-        var restored: [String] = []
-        if let original = original, !original.isEmpty {
-            restored = original.filter { currentEnabled.contains($0) }
-            for svc in currentEnabled where !restored.contains(svc) {
-                restored.append(svc)
-            }
-            if !restored.isEmpty {
-                _ = ShellRunner.runSync(
-                    executable: "/usr/bin/sudo",
-                    arguments: ["-n", "/usr/sbin/networksetup", "-ordernetworkservices"] + restored,
-                    timeout: 5.0
-                )
-            }
-        }
-
-        if didOverrideRoute {
-            let netstatRes = ShellRunner.runSync(
-                executable: "/usr/sbin/netstat",
-                arguments: ["-rn", "-f", "inet"],
-                timeout: 3.0
-            )
-            let routing = NetworkDiscovery.parseRoutingGateways(netstatRes.stdout)
-            let deviceByServiceName = Dictionary(
-                parsedServices.map { ($0.name, $0.device) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            let restoredGateway: String? = restored.lazy
-                .compactMap { deviceByServiceName[$0] }
-                .compactMap { routing.gatewaysByInterface[$0] }
-                .first ?? settingsStore.loadOriginalDefaultGateway()
-
-            if let gw = restoredGateway, !gw.isEmpty {
-                _ = ShellRunner.runSync(
-                    executable: "/usr/bin/sudo",
-                    arguments: ["-n", "/sbin/route", "-n", "change", "default", gw],
-                    timeout: 3.0
-                )
-            }
-        }
-
-        settingsStore.saveOriginalServiceOrder(nil)
+    private func clearGateway() {
         settingsStore.saveDidOverrideDefaultRoute(false)
         settingsStore.saveOriginalDefaultGateway(nil)
+        settingsStore.defaults.removeObject(forKey: expectedGateway)
+    }
+
+    @discardableResult
+    func restoreOriginalOrderSync(closing: Bool = false) -> Bool {
+        queue.sync {
+            if closing { self.closing = true }
+            return restore()
+        }
+    }
+
+    func recover() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: self.restore()) }
+        }
+    }
+
+    private func restore() -> Bool {
+        let defaults = settingsStore.defaults
+        if let original = settingsStore.loadOriginalServiceOrder() {
+            guard isAuthorized(), let current = services() else { return false }
+            let expected = defaults.stringArray(forKey: expectedOrder)
+            let common = Set(current).intersection(expected ?? original)
+            // Preserve manual changes and the positions of newly added services.
+            if let expected = expected, current.filter(common.contains) == expected.filter(common.contains) {
+                let surviving = Set(current).intersection(original)
+                var iterator = original.filter(surviving.contains).makeIterator()
+                let restored = current.map { surviving.contains($0) ? iterator.next() ?? $0 : $0 }
+                if current != restored {
+                    guard reorder(restored).exitCode == 0, verify({ services() == restored }) else { return false }
+                }
+            }
+            settingsStore.saveOriginalServiceOrder(nil)
+            defaults.removeObject(forKey: expectedOrder)
+        }
+        if settingsStore.loadDidOverrideDefaultRoute() {
+            guard isAuthorized(), let gateway = settingsStore.loadOriginalDefaultGateway(),
+                  let current = route() else { return false }
+            if current.gateway != gateway && current.gateway == defaults.string(forKey: expectedGateway) {
+                guard changeGateway(gateway).exitCode == 0, verify({ route()?.gateway == gateway }) else { return false }
+            }
+            clearGateway()
+        }
+        return true
     }
 }

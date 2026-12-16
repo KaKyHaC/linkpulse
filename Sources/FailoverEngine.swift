@@ -60,6 +60,10 @@ public final class FailoverEngine: ObservableObject {
     @Published public private(set) var lastError: String?
     @Published public var settings: AppSettings {
         didSet {
+            if oldValue.routingPolicy != settings.routingPolicy || oldValue.homeWiFiSSID != settings.homeWiFiSSID ||
+                oldValue.links != settings.links || oldValue.manualHomeInterfaces != settings.manualHomeInterfaces {
+                resetStreaks()
+            }
             settingsStore.saveSettings(settings)
             applySettingsToChannels()
         }
@@ -78,31 +82,63 @@ public final class FailoverEngine: ObservableObject {
     }
 
     public var activeChannel: NetworkChannel? {
-        channels.first(where: { $0.isActive }) ?? channels.first
+        channels.first(where: { $0.isActive })
     }
 
-    private let settingsStore = SettingsStore()
+    private let settingsStore: SettingsStore
     private let discovery = NetworkDiscovery()
-    private let prober = InterfaceProber()
+    private let prober: ChannelProbing
+    private let discover: @MainActor () async -> [DiscoveredInterface]
     private let switcher: RouteSwitcher
     private let notifier = NotificationManager()
 
-    private var enabledServiceNames: [String] = []
+    @Published public private(set) var isSwitching = false
+    @Published public private(set) var lockUntil: Date?
+    @Published public private(set) var testBytes: [String: Int] = [:]
+    private var usageDay = Date.distantPast
+    private var speedTask: Task<Void, Never>?
+    private var pendingManualTest = false
+    private var networkChanged = false
+    private var stopped = false
+    private var sleeping = false
+    private var lastDownloadEnded = Date.distantPast
+    private var lowPower: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
+
+    func setSleeping(_ value: Bool) {
+        sleeping = value
+        networkChanged = true
+        resetStreaks()
+        if value {
+            speedTask?.cancel()
+        } else {
+            discovery.invalidate()
+            if let until = lockUntil, until <= Date() { setMode(.auto) }
+            checkBackups()
+        }
+    }
+    private var unlockTask: Task<Void, Never>?
     private var monitorTask: Task<Void, Never>?
     private var isCycleInFlight = false
     private var lastHealthProbeAtByIface: [String: Date] = [:]
-    private var lastSpeedtestAtByIface: [String: Date] = [:]
+    private var lastSpeedtestAtByKey: [String: Date] = [:]
+    private var lastSwitchAttemptFailed: Date?
     private var lastSwitchAt: Date?
     private var emergencyBadStreak: Int = 0
     private var betterCandidateStreak: [String: Int] = [:]
     private var homeHealthyStreak: Int = 0
     private var hasNotifiedHomeDown = false
 
-    public init() {
-        let loaded = settingsStore.loadSettings()
-        self.settings = loaded
-        self.switcher = RouteSwitcher(settingsStore: settingsStore)
-        self.isAuthorized = switcher.isAuthorized()
+    public convenience init() {
+        self.init(store: SettingsStore(), prober: InterfaceProber())
+    }
+
+    init(store: SettingsStore, prober: ChannelProbing,
+         discover: (@MainActor () async -> [DiscoveredInterface])? = nil) {
+        self.settingsStore = store
+        self.settings = store.loadSettings()
+        self.prober = prober
+        self.switcher = RouteSwitcher(settingsStore: store)
+        self.discover = discover ?? { [discovery] in await discovery.discoverActiveInterfaces().interfaces }
     }
 
     public init(
@@ -112,8 +148,11 @@ public final class FailoverEngine: ObservableObject {
         isAuthorized: Bool = true,
         settings: AppSettings = .default
     ) {
+        self.settingsStore = SettingsStore()
         self.settings = settings
+        self.prober = InterfaceProber()
         self.switcher = RouteSwitcher(settingsStore: settingsStore)
+        self.discover = { [] }
         self.channels = demoChannels
         self.events = demoEvents
         self.mode = mode
@@ -121,41 +160,70 @@ public final class FailoverEngine: ObservableObject {
     }
 
     public func start() {
+        stopped = false
+        refreshUsage()
         notifier.requestAuthorizationIfNeeded()
-        isAuthorized = switcher.refreshAuthorization()
 
         discovery.startWatching { [weak self] in
             Task { @MainActor [weak self] in
-                await self?.runProbeCycle(forceSpeedtest: false)
+                guard let self = self else { return }
+                self.networkChanged = true
+                await self.runProbeCycle(forceSpeedtest: false)
             }
         }
 
         monitorTask?.cancel()
         monitorTask = Task { [weak self] in
             guard let self = self else { return }
-            await self.runProbeCycle(forceSpeedtest: true)
+            let manager = self.switcher
+            let permitted = await Task.detached { manager.refreshAuthorization() }.value
+            if permitted, !(await manager.recover()) {
+                self.lastError = self.l10n.t("Network restoration pending", "Очікується відновлення мережі")
+                self.setMode(.paused)
+            }
+            self.isAuthorized = permitted
             while !Task.isCancelled {
-                let intervalNs = UInt64(max(2, self.settings.pingIntervalSec)) * 1_000_000_000
-                try? await Task.sleep(nanoseconds: intervalNs)
-                if Task.isCancelled { break }
+                let start = Date()
                 await self.runProbeCycle(forceSpeedtest: false)
+                let interval = self.emergencyBadStreak == 1 && self.isAuthorized ? 1 : max(2, self.settings.pingIntervalSec)
+                let remaining = max(0.25, Double(interval) - Date().timeIntervalSince(start))
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
             }
         }
     }
 
     public func stop() {
         monitorTask?.cancel()
+        stopped = true
+        speedTask?.cancel()
+        unlockTask?.cancel()
         monitorTask = nil
         discovery.stopWatching()
     }
 
     public func shutdownAndRestore() {
         stop()
-        switcher.restoreOriginalOrderSync()
+        switcher.restoreOriginalOrderSync(closing: true)
     }
 
-    public func setMode(_ newMode: FailoverMode) {
+    public func setMode(_ newMode: FailoverMode, minutes: Int? = nil) {
+        unlockTask?.cancel()
+        lockUntil = nil
+        resetStreaks()
         mode = newMode
+        if newMode == .locked, let minutes = minutes {
+            lockUntil = Date().addingTimeInterval(Double(minutes * 60))
+            unlockTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(minutes * 60) * 1_000_000_000)
+                if !Task.isCancelled { self?.setMode(.auto) }
+            }
+        }
+    }
+
+    private func resetStreaks() {
+        emergencyBadStreak = 0
+        betterCandidateStreak = [:]
+        homeHealthyStreak = 0
     }
 
     public func applyPreset(_ preset: SettingsPreset) {
@@ -172,6 +240,12 @@ public final class FailoverEngine: ObservableObject {
 
     public func authorizeSystemSwitching() async {
         let ok = await switcher.installSudoersRule()
+        if ok, !(await switcher.recover()) {
+            setMode(.paused)
+            lastError = l10n.t("Network restoration pending", "Очікується відновлення мережі")
+            isAuthorized = true
+            return
+        }
         isAuthorized = ok
         if ok {
             lastError = nil
@@ -182,8 +256,20 @@ public final class FailoverEngine: ObservableObject {
     }
 
     public func removeSystemAuthorization() async {
+        guard !isSwitching else { return }
+        isSwitching = true
+        defer { isSwitching = false }
+        guard await switcher.recover() else {
+            lastError = l10n.t("Could not restore network settings", "Не вдалося відновити налаштування мережі")
+            return
+        }
         _ = await switcher.removeSudoersRule()
         isAuthorized = switcher.refreshAuthorization()
+    }
+
+    public func checkBackups() {
+        networkChanged = true
+        Task { [weak self] in await self?.runProbeCycle(forceSpeedtest: false) }
     }
 
     public func runSpeedtestNow() {
@@ -194,21 +280,19 @@ public final class FailoverEngine: ObservableObject {
 
     public func switchManually(to interfaceName: String) {
         Task { @MainActor [weak self] in
-            guard let self = self,
+            guard let self = self, !self.stopped, !self.isSwitching, self.mode != .locked,
                   let target = self.channels.first(where: { $0.interfaceName == interfaceName }) else { return }
+            self.isSwitching = true
             let prevName = self.activeChannel?.displayName ?? "—"
-            let outcome = await self.switcher.switchTo(
-                channel: target,
-                allChannels: self.channels,
-                allEnabledServiceNames: self.enabledServiceNames
-            )
+            let outcome = await self.switcher.switchTo(channel: target)
+            self.isSwitching = false
             self.handleSwitchOutcome(outcome, fromName: prevName, toChannel: target, reason: self.l10n.reasonManual, isManual: true)
         }
     }
 
     public func renameChannel(interfaceName: String, newName: String) {
         guard let ch = channels.first(where: { $0.interfaceName == interfaceName }) else { return }
-        let key = channelStorageKey(ch)
+        let key = ch.policyKey
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             settings.customNamesByKey.removeValue(forKey: key)
@@ -220,7 +304,7 @@ public final class FailoverEngine: ObservableObject {
     public func toggleHomeWiFi(interfaceName: String) {
         guard let ch = channels.first(where: { $0.interfaceName == interfaceName }) else { return }
         if let ssid = ch.ssid, !ssid.isEmpty {
-            settings.homeWiFiSSID = ssid
+            settings.homeWiFiSSID = settings.homeWiFiSSID == ssid ? "" : ssid
         } else {
             if settings.manualHomeInterfaces.contains(interfaceName) {
                 settings.manualHomeInterfaces.removeAll { $0 == interfaceName }
@@ -233,37 +317,47 @@ public final class FailoverEngine: ObservableObject {
     // MARK: - Probe & Decision Cycle
 
     public func runProbeCycle(forceSpeedtest: Bool) async {
-        guard !isCycleInFlight else { return }
+        guard !stopped, !sleeping else { return }
+        if forceSpeedtest { pendingManualTest = true }
+        guard !isCycleInFlight, !isSwitching else { return }
+        let refreshAll = networkChanged || pendingManualTest
+        networkChanged = false
+        let priorSwitch = lastSwitchAt
         isCycleInFlight = true
         isProbing = true
         defer {
             isCycleInFlight = false
             isProbing = false
-            isRunningSpeedtest = false
             probingInterfaces = []
+            if !stopped && !sleeping && (networkChanged || (pendingManualTest && speedTask == nil)) {
+                Task { [weak self] in await self?.runProbeCycle(forceSpeedtest: false) }
+            }
         }
 
-        let (discovered, serviceNames) = await discovery.discoverActiveInterfaces()
-        self.enabledServiceNames = serviceNames
+        let discovered = await discover()
 
-        if !serviceNames.isEmpty {
-            switcher.snapshotOriginalOrderIfNeeded(serviceNames)
-        }
-
+        guard !stopped, !sleeping, !Task.isCancelled else { return }
         let now = Date()
-        let previousByIface = Dictionary(uniqueKeysWithValues: channels.map { ($0.interfaceName, $0) })
+        let previousByIface = Dictionary(uniqueKeysWithValues: channels.compactMap { ch -> (String, NetworkChannel)? in
+            guard discovered.contains(where: { ch.matches($0) }) else { return nil }
+            return (ch.interfaceName, ch)
+        })
+        if previousByIface.count != channels.count ||
+            activeChannel?.interfaceName != discovered.first(where: { $0.isPrimaryDefaultRoute })?.interfaceName {
+            resetStreaks()
+        }
 
-        let currentActive = channels.first(where: { $0.isActive }) ?? channels.first
+        let currentActive = activeChannel
         let multiplier = Self.backupProbeIntervalMultiplier(
             activeScore: currentActive?.score ?? 50,
-            activeLossPct: currentActive?.packetLossPct ?? 0,
+            activeLossPct: currentActive?.effectiveLoss ?? 0,
             adaptiveEnabled: settings.adaptiveBackupProbing
         )
         self.lastBackupMultiplier = multiplier
 
         let basePingInterval = TimeInterval(max(2, settings.pingIntervalSec))
         let healthTargets = discovered.filter { item in
-            if forceSpeedtest || item.isPrimaryDefaultRoute { return true }
+            if refreshAll || emergencyBadStreak > 0 || item.isPrimaryDefaultRoute { return true }
             guard let prev = previousByIface[item.interfaceName],
                   let lastHealth = lastHealthProbeAtByIface[item.interfaceName] else {
                 return true
@@ -278,7 +372,7 @@ public final class FailoverEngine: ObservableObject {
         probingInterfaces = Set(healthTargets.map { $0.interfaceName })
 
         let targetHost = settings.pingTargetHost
-        let packetCount = settings.pingPacketCount
+        let packetCount = lowPower ? min(3, settings.pingPacketCount) : settings.pingPacketCount
 
         let healthResults: [String: HealthProbeResult] = await withTaskGroup(of: HealthProbeResult.self) { group in
             for item in healthTargets {
@@ -297,91 +391,55 @@ public final class FailoverEngine: ObservableObject {
             lastHealthProbeAtByIface[item.interfaceName] = now
         }
 
-        let speedTargets = healthTargets.filter { item in
-            if forceSpeedtest { return true }
-            let health = healthResults[item.interfaceName]
-            let hasLink = (health?.httpOK ?? false) || ((health?.ping.packetLossPct ?? 100.0) < 100.0)
-            guard hasLink else { return false }
-            guard let prev = previousByIface[item.interfaceName] else { return true }
-            if prev.status == .offline { return true }
-            if prev.speedMbps == nil && (health?.httpOK ?? false) { return true }
-
-            guard settings.speedtestIntervalSec > 0 else { return false }
-            let lastSpeed = lastSpeedtestAtByIface[item.interfaceName] ?? prev.lastSpeedTestAt
-            guard let lastSpeed = lastSpeed else { return true }
-            let effectiveSpeedInterval: TimeInterval = item.isPrimaryDefaultRoute
-                ? TimeInterval(settings.speedtestIntervalSec)
-                : TimeInterval(settings.speedtestIntervalSec) * Double(multiplier)
-            return now.timeIntervalSince(lastSpeed) >= effectiveSpeedInterval
-        }
-
-        var speedResults: [String: SpeedProbeResult] = [:]
-        if !speedTargets.isEmpty {
-            isRunningSpeedtest = true
-            let sizeKB = settings.speedtestSizeKB
-            speedResults = await withTaskGroup(of: SpeedProbeResult.self) { group in
-                for item in speedTargets {
-                    group.addTask { [prober] in
-                        await prober.probeSpeed(interface: item.interfaceName, sizeKB: sizeKB)
-                    }
-                }
-                var map: [String: SpeedProbeResult] = [:]
-                for await res in group {
-                    map[res.interfaceName] = res
-                }
-                return map
-            }
-            for item in speedTargets {
-                lastSpeedtestAtByIface[item.interfaceName] = now
-            }
-        }
-
+        guard !stopped, !sleeping, !Task.isCancelled, !networkChanged, !isSwitching, priorSwitch == lastSwitchAt else { return }
+        let completedAt = Date()
         var updatedChannels: [NetworkChannel] = []
 
         for item in discovered {
             let prev = previousByIface[item.interfaceName]
-            let key = storageKeyFor(interfaceName: item.interfaceName, serviceName: item.serviceName, ssid: item.ssid)
+            let key = NetworkChannel.key(interfaceName: item.interfaceName, serviceName: item.serviceName, ssid: item.ssid)
             let customName = settings.customNamesByKey[key]
             let isHome = isHomeInterface(item: item)
 
             if let health = healthResults[item.interfaceName] {
-                let speedRes = speedResults[item.interfaceName]
+                // A background download may have completed during this health cycle.
+                let recent = channels.first(where: { $0.matches(item) })
                 let pingAvg = health.ping.avgMs
                 let jitter = health.ping.jitterMs
-                let loss = health.ping.packetLossPct
+                let rawLoss = health.ping.packetLossPct
+                let loss = Self.windowLoss(raw: rawLoss, history: prev?.history ?? [], now: completedAt)
                 let httpOK = health.httpOK
                 let ttfb = health.ttfbMs
 
-                var speedMbps = speedRes?.speedMbps ?? prev?.speedMbps
-                let lastSpeedAt = (speedRes?.speedMbps != nil) ? now : prev?.lastSpeedTestAt
-                if !httpOK && loss >= 99.9 {
-                    speedMbps = nil
-                }
+                let lastSpeedAt = recent?.lastSpeedTestAt
+                let ttl = Double(max(300, settings.speedtestIntervalSec * (item.isPrimaryDefaultRoute ? 2 : 8)))
+                let validSpeed = lastSpeedAt.map { completedAt.timeIntervalSince($0) < ttl } ?? false
+                let speedMbps = validSpeed && (httpOK || loss < 100) ? recent?.speedMbps : nil
 
                 let score = InterfaceProber.computeHealthScore(
                     avgPingMs: pingAvg,
                     jitterMs: jitter,
                     packetLossPct: loss,
                     httpOK: httpOK,
-                    speedMbps: speedMbps
+                    speedMbps: speedMbps, ttfbMs: ttfb
                 )
                 let status = InterfaceProber.classifyStatus(score: score, httpOK: httpOK, packetLossPct: loss, avgPingMs: pingAvg)
 
                 let sample = ProbeSample(
-                    timestamp: now,
+                    timestamp: completedAt,
                     avgPingMs: pingAvg,
                     jitterMs: jitter,
-                    packetLossPct: loss,
+                    packetLossPct: rawLoss,
                     httpOK: httpOK,
                     ttfbMs: ttfb,
-                    speedMbps: speedMbps,
+                    speedMbps: nil,
                     score: score
                 )
 
-                var history = prev?.history ?? []
+                var history = recent?.history ?? []
                 history.append(sample)
-                if history.count > 24 {
-                    history.removeFirst(history.count - 24)
+                if history.count > 300 {
+                    history.removeFirst(history.count - 300)
                 }
 
                 updatedChannels.append(
@@ -404,11 +462,11 @@ public final class FailoverEngine: ObservableObject {
                         ttfbMs: ttfb,
                         speedMbps: speedMbps,
                         lastSpeedTestAt: lastSpeedAt,
-                        lastProbeAt: now,
+                        lastProbeAt: completedAt,
                         history: history
                     )
                 )
-            } else if var carried = prev {
+            } else if var carried = channels.first(where: { $0.matches(item) }) {
                 carried.isActive = item.isPrimaryDefaultRoute
                 carried.isHomeWiFi = isHome
                 carried.customName = customName
@@ -416,7 +474,11 @@ public final class FailoverEngine: ObservableObject {
             }
         }
 
-        // Ensure active channel stays first or clearly marked
+        for i in updatedChannels.indices {
+            if let current = channels.first(where: { $0.identity == updatedChannels[i].identity }) {
+                updatedChannels[i].speedHistory = current.speedHistory
+            }
+        }
         self.channels = updatedChannels
 
         if let home = updatedChannels.first(where: { $0.isHomeWiFi }) {
@@ -435,7 +497,7 @@ public final class FailoverEngine: ObservableObject {
                 betterCandidateStreak: betterCandidateStreak,
                 homeHealthyStreak: homeHealthyStreak,
                 lastSwitchAt: lastSwitchAt,
-                now: now,
+                now: completedAt,
                 settings: settings
             )
         )
@@ -446,13 +508,11 @@ public final class FailoverEngine: ObservableObject {
 
         if let targetIface = decision.targetInterface,
            let targetChannel = updatedChannels.first(where: { $0.interfaceName == targetIface }),
-           isAuthorized {
+           isAuthorized, !isSwitching, completedAt.timeIntervalSince(lastSwitchAttemptFailed ?? .distantPast) >= 15 {
+            isSwitching = true
+            defer { isSwitching = false }
             let prevName = updatedChannels.first(where: { $0.isActive })?.displayName ?? "—"
-            let outcome = await switcher.switchTo(
-                channel: targetChannel,
-                allChannels: updatedChannels,
-                allEnabledServiceNames: enabledServiceNames
-            )
+            let outcome = await switcher.switchTo(channel: targetChannel)
             handleSwitchOutcome(
                 outcome,
                 fromName: prevName,
@@ -461,6 +521,91 @@ public final class FailoverEngine: ObservableObject {
                 isHomeFailback: decision.isHomeFailback
             )
         }
+        if !stopped && !sleeping && !networkChanged { scheduleSpeedTests(now: Date(), multiplier: multiplier) }
+    }
+
+    nonisolated static func windowLoss(raw: Double, history: [ProbeSample], now: Date) -> Double {
+        guard raw < 100 else { return raw }
+        let recent = history.suffix(10).filter {
+            $0.avgPingMs != nil && now.timeIntervalSince($0.timestamp) < 45
+        }
+        return (raw + recent.reduce(0) { $0 + $1.packetLossPct }) / Double(recent.count + 1)
+    }
+
+    private func refreshUsage() {
+        let day = Calendar.current.startOfDay(for: Date())
+        guard day != usageDay else { return }
+        usageDay = day
+        let defaults = settingsStore.defaults
+        testBytes = defaults.object(forKey: "testDay") as? Date == day
+            ? defaults.dictionary(forKey: "testBytes") as? [String: Int] ?? [:] : [:]
+        defaults.set(testBytes, forKey: "testBytes")
+        defaults.set(day, forKey: "testDay")
+    }
+
+    nonisolated static func shouldTest(_ ch: NetworkChannel, settings: AppSettings, manual: Bool,
+                                       used: Int, last: Date?, now: Date, multiplier: Int) -> Bool {
+        if manual { return true }
+        let policy = settings.links[ch.policyKey] ?? LinkPolicy()
+        guard settings.speedtestIntervalSec > 0, policy.automaticTests, ch.httpOK,
+              policy.dailyMiB == 0 || used + settings.speedtestSizeKB * 1024 <= policy.dailyMiB * 1048576 else { return false }
+        let interval = settings.speedtestIntervalSec * (ch.isActive ? 1 : multiplier)
+        return last.map { now.timeIntervalSince($0) >= Double(interval) } ?? true
+    }
+
+    private func scheduleSpeedTests(now: Date, multiplier: Int) {
+        refreshUsage()
+        guard speedTask == nil else { return }
+        let manual = pendingManualTest
+        pendingManualTest = false
+        let targets = channels.filter { channel in
+            if !manual && (lowPower || emergencyBadStreak > 0 || !probingInterfaces.contains(channel.interfaceName)) {
+                return false
+            }
+            if !manual, now.timeIntervalSince(lastDownloadEnded) > 2 * Double(settings.pingIntervalSec),
+               (discovery.receiveRates[channel.interfaceName] ?? 0) >= 10 { return false }
+            return Self.shouldTest(channel, settings: settings, manual: manual, used: testBytes[channel.policyKey] ?? 0,
+                            last: lastSpeedtestAtByKey[channel.policyKey], now: now, multiplier: multiplier)
+        }
+        guard !targets.isEmpty else { return }
+        for target in targets { lastSpeedtestAtByKey[target.policyKey] = now }
+        isRunningSpeedtest = true
+        let size = settings.speedtestSizeKB
+        speedTask = Task { [weak self, prober] in
+            await withTaskGroup(of: (NetworkChannel, SpeedProbeResult).self) { group in
+                for target in targets {
+                    group.addTask {
+                        (target, await prober.probeSpeed(interface: target.interfaceName, sizeKB: size))
+                    }
+                }
+                for await (target, result) in group {
+                    guard let self = self, !Task.isCancelled else { continue }
+                    self.recordSpeed(result, target: target)
+                }
+            }
+            self?.lastDownloadEnded = Date()
+            self?.speedTask = nil
+            self?.isRunningSpeedtest = false
+            if self?.pendingManualTest == true { await self?.runProbeCycle(forceSpeedtest: false) }
+        }
+    }
+
+    private func recordSpeed(_ result: SpeedProbeResult, target: NetworkChannel) {
+        self.refreshUsage()
+        self.testBytes[target.policyKey, default: 0] += Int(result.bytesDownloaded)
+        self.settingsStore.defaults.set(self.testBytes, forKey: "testBytes")
+        guard let speed = result.speedMbps,
+              let i = self.channels.firstIndex(where: { $0.identity == target.identity && $0.httpOK }) else { return }
+        var channel = self.channels[i]
+        channel.speedMbps = speed
+        channel.lastSpeedTestAt = Date()
+        channel.score = InterfaceProber.computeHealthScore(avgPingMs: channel.avgPingMs, jitterMs: channel.jitterMs,
+            packetLossPct: channel.packetLossPct, httpOK: true, speedMbps: speed, ttfbMs: channel.ttfbMs)
+        channel.status = InterfaceProber.classifyStatus(score: channel.score, httpOK: true,
+            packetLossPct: channel.packetLossPct, avgPingMs: channel.avgPingMs)
+        channel.speedHistory.append(ChartPoint(timestamp: Date(), value: speed))
+        channel.speedHistory = Array(channel.speedHistory.suffix(60))
+        self.channels[i] = channel
     }
 
     private func handleSwitchOutcome(
@@ -474,9 +619,14 @@ public final class FailoverEngine: ObservableObject {
         switch outcome {
         case .success:
             lastError = nil
+            resetStreaks()
+            discovery.invalidate()
             lastSwitchAt = Date()
-            for idx in channels.indices {
-                channels[idx].isActive = (channels[idx].interfaceName == toChannel.interfaceName)
+            lastSwitchAttemptFailed = nil
+            channels = channels.map { item in
+                var updated = item
+                updated.isActive = item.interfaceName == toChannel.interfaceName
+                return updated
             }
             let event = SwitchEvent(
                 fromName: fromName,
@@ -503,35 +653,31 @@ public final class FailoverEngine: ObservableObject {
             isAuthorized = false
             lastError = l10n.errAuthRequired
         case .failed(let msg):
+            discovery.invalidate()
+            lastSwitchAttemptFailed = Date()
             lastError = msg
         }
     }
 
     private func applySettingsToChannels() {
-        for idx in channels.indices {
-            let ch = channels[idx]
-            let key = channelStorageKey(ch)
-            channels[idx].customName = settings.customNamesByKey[key]
-            channels[idx].isHomeWiFi = (ch.kind == .wifi && ch.ssid == settings.homeWiFiSSID) ||
-                settings.manualHomeInterfaces.contains(ch.interfaceName)
+        let updated = channels.map { item -> NetworkChannel in
+            var ch = item
+            ch.customName = settings.customNamesByKey[ch.policyKey]
+            if ch.kind == .wifi, let ssid = ch.ssid, !ssid.isEmpty {
+                ch.isHomeWiFi = ssid == settings.homeWiFiSSID
+            } else {
+                ch.isHomeWiFi = settings.manualHomeInterfaces.contains(ch.interfaceName)
+            }
+            return ch
         }
+        if updated != channels { channels = updated }
     }
 
     private func isHomeInterface(item: DiscoveredInterface) -> Bool {
-        if item.kind == .wifi, let ssid = item.ssid, !settings.homeWiFiSSID.isEmpty {
-            return ssid.caseInsensitiveCompare(settings.homeWiFiSSID) == .orderedSame
+        if item.kind == .wifi, let ssid = item.ssid, !ssid.isEmpty {
+            return ssid == settings.homeWiFiSSID
         }
         return settings.manualHomeInterfaces.contains(item.interfaceName)
-    }
-
-    private func channelStorageKey(_ ch: NetworkChannel) -> String {
-        storageKeyFor(interfaceName: ch.interfaceName, serviceName: ch.serviceName, ssid: ch.ssid)
-    }
-
-    private func storageKeyFor(interfaceName: String, serviceName: String?, ssid: String?) -> String {
-        if let ssid = ssid, !ssid.isEmpty { return "ssid:\(ssid)" }
-        if let svc = serviceName, !svc.isEmpty { return "svc:\(svc)" }
-        return "if:\(interfaceName)"
     }
 
     // MARK: - Pure Failover Decision Engine (Unit-Testable)
@@ -560,7 +706,7 @@ public final class FailoverEngine: ObservableObject {
         }
 
         let switchable = input.channels.filter { $0.isSwitchable }
-        guard switchable.count >= 2 else {
+        guard switchable.count >= 2, let active = switchable.first(where: { $0.interfaceName == input.activeInterface }) else {
             return FailoverDecisionOutput(
                 targetInterface: nil,
                 reason: nil,
@@ -571,16 +717,21 @@ public final class FailoverEngine: ObservableObject {
             )
         }
 
-        let active = switchable.first(where: { $0.interfaceName == input.activeInterface }) ?? switchable.first!
-        let backups = switchable.filter { $0.interfaceName != active.interfaceName }
+        let backups = switchable.filter {
+            $0.interfaceName != active.interfaceName && input.settings.links[$0.policyKey]?.allowAutomatic != false
+        }
+        let preferHome = input.settings.routingPolicy == .preferHome
+        func stableHome(_ ch: NetworkChannel) -> Bool {
+            ch.httpOK && ch.effectiveLoss <= 2 && ch.score >= 60 &&
+                (ch.avgPingMs ?? ch.ttfbMs ?? 999) < (ch.icmpUnavailable ? 600 : 150) &&
+                (ch.speedMbps ?? ch.speedHistory.last?.value ?? 3) >= 3
+        }
 
         // 1. Home Wi-Fi Priority Failback
         var nextHomeStreak = input.homeHealthyStreak
-        if !active.isHomeWiFi, let home = backups.first(where: { $0.isHomeWiFi }) {
+        if preferHome, !active.isHomeWiFi, let home = backups.first(where: { $0.isHomeWiFi }) {
             if input.freshlyProbedInterfaces.contains(home.interfaceName) {
-                let speedOK = (home.speedMbps ?? 0) >= 3.0 || (home.httpOK && (home.avgPingMs ?? 999) < 80)
-                let isHomeStable = home.httpOK && home.packetLossPct <= 2.0 && (home.avgPingMs ?? 999) < 150 && speedOK
-                if isHomeStable {
+                if stableHome(home) {
                     nextHomeStreak += 1
                     if nextHomeStreak >= 3 {
                         let l = L10n(lang: input.settings.language)
@@ -606,7 +757,7 @@ public final class FailoverEngine: ObservableObject {
             guard let last = input.lastSwitchAt else { return false }
             return input.now.timeIntervalSince(last) < 15.0
         }()
-        let isActiveEmergency = !active.httpOK || active.packetLossPct >= input.settings.emergencyLossThresholdPct || active.status == .offline
+        let isActiveEmergency = !active.httpOK || active.effectiveLoss >= input.settings.emergencyLossThresholdPct || active.status == .offline
         var nextEmergencyStreak = input.emergencyBadStreak
         if input.freshlyProbedInterfaces.contains(active.interfaceName) {
             if isActiveEmergency {
@@ -614,11 +765,16 @@ public final class FailoverEngine: ObservableObject {
                 if nextEmergencyStreak >= 2 && !inEmergencyCooldown {
                     if let bestBackup = backups
                         .filter({ candidate in
-                            candidate.status != .offline &&
-                            candidate.score >= active.score + 15 &&
-                            (candidate.httpOK || candidate.packetLossPct <= active.packetLossPct - 20.0)
+                            input.freshlyProbedInterfaces.contains(candidate.interfaceName) &&
+                            candidate.httpOK && candidate.status != .offline &&
+                            candidate.effectiveLoss < input.settings.emergencyLossThresholdPct &&
+                            (!active.httpOK || candidate.score >= active.score + 15)
                         })
-                        .sorted(by: { $0.score > $1.score })
+                        .sorted(by: {
+                            let left = input.settings.links[$0.policyKey]?.priority ?? 0
+                            let right = input.settings.links[$1.policyKey]?.priority ?? 0
+                            return left == right ? $0.score > $1.score : left > right
+                        })
                         .first {
                         let l = L10n(lang: input.settings.language)
                         return FailoverDecisionOutput(
@@ -643,7 +799,7 @@ public final class FailoverEngine: ObservableObject {
         }()
 
         var nextBetter = input.betterCandidateStreak
-        if inCooldown {
+        if inCooldown || input.settings.routingPolicy == .failoverOnly || (preferHome && active.isHomeWiFi && stableHome(active)) {
             return FailoverDecisionOutput(
                 targetInterface: nil,
                 reason: nil,
@@ -668,7 +824,7 @@ public final class FailoverEngine: ObservableObject {
                 return true
             }()
 
-            if candidate.status == .healthy && scoreDiff >= input.settings.smartUpgradeScoreDelta && speedAdvantageOK {
+            if candidate.httpOK && candidate.status == .healthy && scoreDiff >= input.settings.smartUpgradeScoreDelta && speedAdvantageOK {
                 let count = (nextBetter[candidate.interfaceName] ?? 0) + 1
                 nextBetter[candidate.interfaceName] = count
                 if count >= 4 {

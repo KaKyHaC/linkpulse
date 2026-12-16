@@ -30,6 +30,16 @@ public final class NetworkDiscovery {
     private var debounceWorkItem: DispatchWorkItem?
     private var cachedServices: [NetworkServiceEntry] = []
     private var serviceOrderDirty = true
+    private var routingCache: (date: Date, defaultInterface: String?, gatewaysByInterface: [String: String])?
+    private var lastCounters: [String: (bytes: UInt32, date: Date)] = [:]
+    private(set) var receiveRates: [String: Double] = [:]
+
+    @MainActor func invalidate() {
+        serviceOrderDirty = true
+        routingCache = nil
+        lastCounters = [:]
+        receiveRates = [:]
+    }
     private var lastServiceFetchAt: Date?
     private let locationHelper = WiFiLocationHelper()
 
@@ -63,7 +73,7 @@ public final class NetworkDiscovery {
             guard let info = info else { return }
             let instance = Unmanaged<NetworkDiscovery>.fromOpaque(info).takeUnretainedValue()
             DispatchQueue.main.async {
-                instance.serviceOrderDirty = true
+                instance.invalidate()
                 instance.debounceWorkItem?.cancel()
                 let work = DispatchWorkItem { [weak instance] in
                     instance?.onChangeHandler?()
@@ -103,6 +113,7 @@ public final class NetworkDiscovery {
         onChangeHandler = nil
     }
 
+    @MainActor
     public func discoverActiveInterfaces() async -> (interfaces: [DiscoveredInterface], allEnabledServices: [String]) {
         let now = Date()
         let needsServiceRefresh = serviceOrderDirty ||
@@ -110,11 +121,15 @@ public final class NetworkDiscovery {
             lastServiceFetchAt == nil ||
             now.timeIntervalSince(lastServiceFetchAt!) >= 60.0
 
-        async let netstatResult = ShellRunner.run(
-            executable: "/usr/sbin/netstat",
-            arguments: ["-rn", "-f", "inet"],
-            timeout: 5.0
-        )
+        let routing: (defaultInterface: String?, gatewaysByInterface: [String: String])
+        if let cache = routingCache, !needsServiceRefresh, now.timeIntervalSince(cache.date) < 15 {
+            routing = (cache.defaultInterface, cache.gatewaysByInterface)
+        } else {
+            let result = await ShellRunner.run(executable: "/usr/sbin/netstat",
+                                               arguments: ["-rn", "-f", "inet"], timeout: 3)
+            routing = Self.parseRoutingGateways(result.stdout)
+            if result.exitCode == 0 { routingCache = (now, routing.defaultInterface, routing.gatewaysByInterface) }
+        }
 
         let services: [NetworkServiceEntry]
         if needsServiceRefresh {
@@ -134,9 +149,15 @@ public final class NetworkDiscovery {
             services = cachedServices
         }
 
-        let netstatOut = await netstatResult
-        let routing = Self.parseRoutingGateways(netstatOut.stdout)
-        let ipv4Map = Self.activeIPv4Addresses()
+        var counters: [String: UInt32] = [:]
+        let ipv4Map = Self.interfaceSnapshot(counters: &counters)
+        receiveRates = [:]
+        for (name, bytes) in counters {
+            if let last = lastCounters[name], let rate = Self.receiveMbps(before: last.bytes, after: bytes, elapsed: now.timeIntervalSince(last.date)) {
+                receiveRates[name] = rate
+            }
+        }
+        lastCounters = counters.mapValues { ($0, now) }
 
         var serviceByDevice: [String: NetworkServiceEntry] = [:]
         var enabledServiceNames: [String] = []
@@ -366,6 +387,7 @@ public final class NetworkDiscovery {
             // Unscoped default route does not carry 'I' (IFSCOPE) flag
             if !flags.contains("I") && defaultIface == nil {
                 defaultIface = iface
+                gateways[iface] = gw
             }
             if gateways[iface] == nil {
                 gateways[iface] = gw
@@ -375,7 +397,17 @@ public final class NetworkDiscovery {
         return (defaultIface, gateways)
     }
 
+    static func receiveMbps(before: UInt32, after: UInt32, elapsed: Double) -> Double? {
+        guard elapsed >= 1, elapsed < 60, after >= before else { return nil }
+        return Double(after - before) * 8 / (elapsed * 1_000_000)
+    }
+
     public static func activeIPv4Addresses() -> [String: String] {
+        var counters: [String: UInt32] = [:]
+        return interfaceSnapshot(counters: &counters)
+    }
+
+    private static func interfaceSnapshot(counters: inout [String: UInt32]) -> [String: String] {
         var result: [String: String] = [:]
         var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPointer) == 0, let firstAddr = ifaddrPointer else {
@@ -393,6 +425,9 @@ public final class NetworkDiscovery {
             let isRunning = (flags & IFF_RUNNING) != 0
             let name = String(cString: interface.ifa_name)
 
+            if interface.ifa_addr?.pointee.sa_family == UInt8(AF_LINK), let data = interface.ifa_data {
+                counters[name] = data.assumingMemoryBound(to: if_data.self).pointee.ifi_ibytes
+            }
             if isUp && isRunning,
                !ignoredPrefixes.contains(where: { name.hasPrefix($0) }),
                let addr = interface.ifa_addr,

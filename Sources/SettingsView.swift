@@ -1,4 +1,5 @@
 import SwiftUI
+import ServiceManagement
 
 public struct SettingsView: View {
     @ObservedObject public var engine: FailoverEngine
@@ -71,6 +72,13 @@ public struct SettingsView: View {
                         Text(l.basicHeader)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(.secondary)
+
+                        Picker(l.t("Switching", "Перемикання"), selection: $engine.settings.routingPolicy) {
+                            Text(l.t("Prefer home Wi-Fi", "Домашній Wi-Fi")).tag(RoutingPolicy.preferHome)
+                            Text(l.t("Best quality", "Найкраща якість")).tag(RoutingPolicy.bestQuality)
+                            Text(l.t("Failover only", "Лише при збоях")).tag(RoutingPolicy.failoverOnly)
+                        }
+                        .controlSize(.small)
 
                         // Home Wi-Fi SSID
                         VStack(alignment: .leading, spacing: 6) {
@@ -152,15 +160,27 @@ public struct SettingsView: View {
                             .labelsHidden()
                         }
 
-                        Toggle(l.compactMenuBarLabel, isOn: Binding(
-                            get: { engine.settings.compactMenuBar },
-                            set: { engine.settings.compactMenuBar = $0 }
-                        ))
-                        .font(.system(size: 11.5))
+                        Picker(l.t("Menu bar", "Смуга меню"), selection: $engine.settings.menuMetric) {
+                            Text(l.t("Speed or ping", "Швидкість або пінг")).tag(MenuMetric.automatic)
+                            Text(l.chartScore).tag(MenuMetric.score)
+                            Text(l.chartPing).tag(MenuMetric.latency)
+                            Text(l.t("Speed + ping", "Швидкість і пінг")).tag(MenuMetric.combined)
+                            Text(l.t("Connection", "Підключення")).tag(MenuMetric.connection)
+                            Text(l.t("Dot only", "Лише крапка")).tag(MenuMetric.minimal)
+                        }.controlSize(.small)
+                        if engine.settings.menuMetric != .minimal && engine.settings.menuMetric != .connection {
+                            Toggle(l.t("Hide connection name", "Приховати назву підключення"), isOn: $engine.settings.compactMenuBar)
+                                .font(.system(size: 11.5))
+                        }
                     }
                     .padding(10)
                     .background(Color.primary.opacity(0.05))
                     .cornerRadius(10)
+
+                    if #available(macOS 13, *) {
+                        LoginOption(l: l)
+                    }
+                    linkOptions(l)
 
                     // Advanced settings
                     VStack(alignment: .leading, spacing: 10) {
@@ -331,6 +351,41 @@ public struct SettingsView: View {
         .padding(14)
     }
 
+    private func linkOptions(_ l: L10n) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(l.t("Connections", "Підключення")).font(.headline)
+            ForEach(engine.channels) { ch in
+                let policy = Binding<LinkPolicy>(
+                    get: { engine.settings.links[ch.policyKey] ?? LinkPolicy() },
+                    set: { engine.settings.links[ch.policyKey] = $0 }
+                )
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Toggle(l.t("Allow automatic selection", "Дозволити автовибір"), isOn: policy.allowAutomatic)
+                        Stepper(l.t("Failover priority", "Пріоритет резерву") + " · \(policy.wrappedValue.priority)",
+                                value: policy.priority, in: 0...10)
+                        Toggle(l.t("Scheduled speed tests", "Тести швидкості за розкладом"), isOn: policy.automaticTests)
+                        Picker(l.t("Daily test limit", "Ліміт тестів на день"), selection: policy.dailyMiB) {
+                            Text(l.t("Unlimited", "Без обмежень")).tag(0)
+                            ForEach([5, 10, 20, 50, 100, 250], id: \.self) { Text("\($0) MiB").tag($0) }
+                        }
+                        Text(l.t("Higher priority wins in an outage. Manual tests bypass the limit.",
+                                 "Вищий пріоритет має перевагу при збої. Ручні тести ігнорують ліміт."))
+                            .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }.padding(.vertical, 6)
+                } label: {
+                    HStack {
+                        Text(ch.displayName).lineLimit(1)
+                        Spacer()
+                        Text(String(format: "%.1f MiB", Double(engine.testBytes[ch.policyKey] ?? 0) / 1048576))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+        }.font(.system(size: 12)).controlSize(.small).padding(10)
+            .background(Color.primary.opacity(0.05)).cornerRadius(10)
+    }
+
     private func presetButton(_ preset: SettingsPreset, title: String, subtitle: String) -> some View {
         let isMatch = (engine.settings == engine.settings.applyingPreset(preset))
         return Button(action: { engine.applyPreset(preset) }) {
@@ -348,5 +403,38 @@ public struct SettingsView: View {
             .cornerRadius(8)
         }
         .buttonStyle(.plain)
+    }
+}
+
+@available(macOS 13, *)
+private struct LoginOption: View {
+    let l: L10n
+    @State private var status = SMAppService.mainApp.status
+    @State private var message: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle(l.t("Open at login", "Запускати при вході"), isOn: Binding(
+                get: { status == .enabled || status == .requiresApproval },
+                set: { enabled in
+                    do {
+                        if enabled { try SMAppService.mainApp.register() }
+                        else { try SMAppService.mainApp.unregister() }
+                        message = nil
+                    } catch { message = error.localizedDescription }
+                    status = SMAppService.mainApp.status
+                }
+            ))
+            if status == .requiresApproval {
+                Button(l.t("Review Login Items", "Переглянути об’єкти входу")) {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            }
+            if let message = message { Text(message).foregroundColor(.orange) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            status = SMAppService.mainApp.status
+        }
+        .font(.system(size: 11.5)).padding(.horizontal, 10)
     }
 }

@@ -4,12 +4,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SDK_PATH="$(xcrun --show-sdk-path)"
 OUT_DIR="$ROOT_DIR/docs/screenshots"
-BIN_OUT="/tmp/linkpulse_screenshot_bin"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+BIN_OUT="$WORK_DIR/linkpulse_screenshot_bin"
 
 mkdir -p "$OUT_DIR"
 
 echo "==> Compiling screenshot renderer..."
-swiftc \
+swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   -target arm64-apple-macosx12.0 \
   -sdk "$SDK_PATH" \
   -framework AppKit \
@@ -39,10 +41,8 @@ echo "==> Rendering 2x Retina screenshots..."
 rm -f "$BIN_OUT"
 
 echo "==> Exporting 256x256 app-icon.png..."
-TMP_ICONSET="/tmp/linkpulse_doc_iconset"
-rm -rf "$TMP_ICONSET"
-swift "$ROOT_DIR/scripts/make_icon.swift" "$TMP_ICONSET"
+TMP_ICONSET="$WORK_DIR/linkpulse_doc_iconset"
+swift -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" "$ROOT_DIR/scripts/make_icon.swift" "$TMP_ICONSET"
 cp "$TMP_ICONSET/icon_128x128@2x.png" "$OUT_DIR/app-icon.png"
-rm -rf "$TMP_ICONSET"
 
 ls -lh "$OUT_DIR"
