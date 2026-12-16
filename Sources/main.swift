@@ -2,13 +2,28 @@ import AppKit
 import SwiftUI
 import Combine
 
+final class FloatingPopoverPanel: NSPanel {
+    var onEscape: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
-    private var popover: NSPopover?
+    private var panel: FloatingPopoverPanel?
     private var engine: FailoverEngine!
     private var cancellables = Set<AnyCancellable>()
     private var pulseTimer: Timer?
     private var pulsePhase: CGFloat = 0.0
+    private var globalMouseMonitor: Any?
+    private var localKeyMonitor: Any?
+
+    private let panelSize = NSSize(width: 404, height: 610)
 
     @MainActor
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -25,10 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         self.statusItem = item
 
-        let pop = NSPopover()
-        pop.behavior = .transient
-        pop.contentSize = NSSize(width: 404, height: 610)
-        pop.contentViewController = NSHostingController(
+        let hostingController = NSHostingController(
             rootView: PopoverView(
                 engine: engine,
                 onQuitAndRestore: { [weak self] in
@@ -36,7 +48,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             )
         )
-        self.popover = pop
+        hostingController.view.frame = NSRect(origin: .zero, size: panelSize)
+
+        let visualEffect = NSVisualEffectView(frame: NSRect(origin: .zero, size: panelSize))
+        visualEffect.material = .popover
+        visualEffect.blendingMode = .behindWindow
+        visualEffect.state = .active
+        visualEffect.wantsLayer = true
+        visualEffect.layer?.cornerRadius = 14
+        visualEffect.layer?.masksToBounds = true
+        visualEffect.layer?.borderWidth = 1
+        visualEffect.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+
+        hostingController.view.autoresizingMask = [.width, .height]
+        visualEffect.addSubview(hostingController.view)
+
+        let p = FloatingPopoverPanel(
+            contentRect: NSRect(origin: .zero, size: panelSize),
+            styleMask: [.borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = .statusBar
+        p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.contentView = visualEffect
+        p.onEscape = { [weak self] in
+            self?.closePanel()
+        }
+        self.panel = p
 
         bindStatusItem()
         engine.start()
@@ -44,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     func applicationWillTerminate(_ notification: Notification) {
+        removeEventMonitors()
         pulseTimer?.invalidate()
         pulseTimer = nil
         engine?.shutdownAndRestore()
@@ -51,18 +96,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     @objc private func togglePopover(_ sender: AnyObject?) {
-        guard let pop = popover, let button = statusItem?.button else { return }
-        if pop.isShown {
-            pop.performClose(sender)
+        guard let panel = panel else { return }
+        if panel.isVisible {
+            closePanel()
         } else {
-            pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            NSApp.activate(ignoringOtherApps: true)
+            openPanel()
+        }
+    }
+
+    @MainActor
+    private func openPanel() {
+        guard let panel = panel, let button = statusItem?.button else { return }
+        positionPanel(panel, relativeTo: button)
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        installEventMonitors()
+    }
+
+    @MainActor
+    private func closePanel() {
+        removeEventMonitors()
+        panel?.orderOut(nil)
+    }
+
+    private func positionPanel(_ panel: FloatingPopoverPanel, relativeTo button: NSStatusBarButton) {
+        let buttonWindow = button.window
+        let screen = buttonWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let screen = screen else { return }
+
+        let buttonFrame = buttonWindow?.frame ?? NSRect(x: screen.frame.midX, y: screen.frame.maxY - 28, width: 80, height: 24)
+        let topBarHeight = max(34.0, screen.frame.maxY - screen.visibleFrame.maxY)
+        let topY = min(buttonFrame.minY, screen.frame.maxY - topBarHeight) - 6.0
+
+        var originX = buttonFrame.midX - panelSize.width / 2.0
+        let minX = screen.frame.minX + 8.0
+        let maxX = screen.frame.maxX - panelSize.width - 8.0
+        originX = min(max(originX, minX), max(minX, maxX))
+
+        let originY = max(screen.frame.minY + 8.0, topY - panelSize.height)
+        panel.setFrame(NSRect(x: originX, y: originY, width: panelSize.width, height: panelSize.height), display: true)
+    }
+
+    @MainActor
+    private func installEventMonitors() {
+        removeEventMonitors()
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, let panel = self.panel, panel.isVisible else { return }
+                let mouseLoc = NSEvent.mouseLocation
+                if let btnWin = self.statusItem?.button?.window, btnWin.frame.contains(mouseLoc) {
+                    return
+                }
+                if !panel.frame.contains(mouseLoc) {
+                    self.closePanel()
+                }
+            }
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 {
+                Task { @MainActor [weak self] in
+                    self?.closePanel()
+                }
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeEventMonitors() {
+        if let m = globalMouseMonitor {
+            NSEvent.removeMonitor(m)
+            globalMouseMonitor = nil
+        }
+        if let k = localKeyMonitor {
+            NSEvent.removeMonitor(k)
+            localKeyMonitor = nil
         }
     }
 
     @MainActor
     private func quitAndRestore() {
-        popover?.performClose(nil)
+        closePanel()
         pulseTimer?.invalidate()
         pulseTimer = nil
         engine.shutdownAndRestore()

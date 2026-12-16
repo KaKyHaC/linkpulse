@@ -3,9 +3,11 @@ import AppKit
 
 public struct SetupGuideView: View {
     public let onBack: () -> Void
-    @State private var copiedCommand = false
+    @State private var copiedId: String?
 
-    private let androidInstallCommand = "curl -fsSL https://github.com/s4wbvnny/BetterTether/releases/download/v0.9.3/bettertether-darwin-$(uname -m | sed 's/x86_64/x64/').tar.gz | tar -xz -C /tmp && sudo mkdir -p /usr/local/bin && sudo mv /tmp/bettertether-darwin-* /usr/local/bin/bettertether && sudo bettertether"
+    private let androidInstallCommand = "curl -fsSL https://github.com/s4wbvnny/BetterTether/releases/download/v0.9.3/bettertether-darwin-$(uname -m | sed 's/x86_64/x64/').tar.gz | tar -xz -C /tmp && sudo mkdir -p /usr/local/bin && sudo mv /tmp/bettertether-darwin-* /usr/local/bin/bettertether && sudo chmod +x /usr/local/bin/bettertether && sudo xattr -cr /usr/local/bin/bettertether"
+    private let androidStartCommand = "sudo nohup bettertether >/tmp/bettertether.log 2>&1 &"
+    private let androidStopCommand = "sudo pkill bettertether"
 
     public init(onBack: @escaping () -> Void) {
         self.onBack = onBack
@@ -44,8 +46,8 @@ public struct SetupGuideView: View {
                         ]
                     )
 
-                    // 2. Android USB + Bluetooth
-                    VStack(alignment: .leading, spacing: 7) {
+                    // 2. Android USB + Bluetooth (step-by-step with copyable commands)
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 6) {
                             Image(systemName: "cable.connector")
                                 .foregroundColor(.green)
@@ -53,37 +55,36 @@ public struct SetupGuideView: View {
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
 
-                        Text("Некоторые Android-смартфоны работают через CDC-NCM из коробки, но большинство используют RNDIS. Для них ставится бесплатный готовый бинарник BetterTether (работает на Intel и Apple Silicon без Xcode, Homebrew и отключения SIP):")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        stepLine(
+                            num: 1,
+                            text: "Один раз установи BetterTether (готовый бинарник для Intel и Apple Silicon — без Xcode, Homebrew и отключения SIP):"
+                        )
+                        copyableCommandRow(id: "install", command: androidInstallCommand)
 
-                        HStack(spacing: 6) {
-                            Text(androidInstallCommand)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Color.black.opacity(0.18))
-                                .cornerRadius(6)
+                        stepLine(
+                            num: 2,
+                            text: "Подключи Android кабелем к Mac и включи на смартфоне: Настройки → Точка доступа и модем → «USB-модем»."
+                        )
 
-                            Button(action: copyCommand) {
-                                HStack(spacing: 3) {
-                                    Image(systemName: copiedCommand ? "checkmark.circle.fill" : "doc.on.doc")
-                                    Text(copiedCommand ? "Скопировано" : "Копировать")
-                                }
-                                .font(.system(size: 11, weight: .medium))
-                            }
-                            .buttonStyle(.bordered)
-                        }
+                        stepLine(
+                            num: 3,
+                            text: "Запускай каждый раз при подключении (в фоне — окно Терминала можно закрывать):"
+                        )
+                        copyableCommandRow(id: "start", command: androidStartCommand)
 
-                        Text("После первого запуска достаточно включать на Android «USB-модем» и запускать: sudo bettertether. Альтернатива без установки: «Bluetooth-модем» или Wi-Fi-точка доступа.")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        stepLine(
+                            num: 4,
+                            text: "Когда закончил работу — останови процесс:"
+                        )
+                        copyableCommandRow(id: "stop", command: androidStopCommand)
+
+                        stepLine(
+                            num: 5,
+                            text: "Альтернатива без терминала: скачай готовый BetterTether.dmg (живёт в трее) либо подключи Android через «Bluetooth-модем» или Wi-Fi-точку доступа."
+                        )
                     }
                     .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.primary.opacity(0.05))
                     .cornerRadius(10)
 
@@ -93,8 +94,9 @@ public struct SetupGuideView: View {
                         title: "3. Функции LinkPulse",
                         color: .teal,
                         steps: [
-                            "Авто — мониторит все подключённые каналы параллельно без разрывов. Меняет маршрут при обрыве (~10 сек) или когда другой канал стабильно быстрее (~20 сек, пауза от дёргания 45 сек).",
-                            "Фикс (🔒) — замораживает текущий канал на время важного созвона (Zoom / Meet), при этом мониторинг других каналов продолжается.",
+                            "Auto (↻) — мониторит все подключённые каналы параллельно без разрывов. Меняет маршрут при обрыве (~10 сек) или когда другой канал стабильно быстрее (~20 сек, пауза от дёргания 45 сек).",
+                            "Lock (🔒) — замораживает текущий канал на время важного созвона (Zoom / Meet), при этом мониторинг других каналов продолжается.",
+                            "Pause (⏸) — отключает автопереключение, оставляя только мониторинг и ручной выбор.",
                             "Домашний Wi-Fi (🏠) — отметь домашнюю сеть иконкой домика. Как только на ней вернётся стабильный интернет, LinkPulse вернёт трафик обратно и пришлёт уведомление.",
                             "Балл комфорта (0–100) — считается от скорости загрузки (логарифмическая шкала) минус штрафы за потери пакетов (−2.5 за каждый %), высокий пинг (>60 мс) и джиттер (>20 мс).",
                             "Выключить и вернуть как было — восстанавливает исходный порядок сетей macOS за долю секунды."
@@ -118,6 +120,43 @@ public struct SetupGuideView: View {
         .padding(14)
     }
 
+    private func stepLine(num: Int, text: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text("\(num).")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.secondary)
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func copyableCommandRow(id: String, command: String) -> some View {
+        let isCopied = (copiedId == id)
+        return HStack(spacing: 6) {
+            Text(command)
+                .font(.system(size: 10.5, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.black.opacity(0.18))
+                .cornerRadius(6)
+
+            Button(action: { copyCommand(id: id, command: command) }) {
+                HStack(spacing: 3) {
+                    Image(systemName: isCopied ? "checkmark.circle.fill" : "doc.on.doc")
+                    Text(isCopied ? "Скопировано" : "Копировать")
+                }
+                .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(.leading, 16)
+    }
+
     private func guideCard(icon: String, title: String, color: Color, steps: [String]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -127,15 +166,7 @@ public struct SetupGuideView: View {
                     .font(.system(size: 12.5, weight: .semibold))
             }
             ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
-                HStack(alignment: .top, spacing: 6) {
-                    Text("\(idx + 1).")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.secondary)
-                    Text(step)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                stepLine(num: idx + 1, text: step)
             }
         }
         .padding(10)
@@ -144,12 +175,14 @@ public struct SetupGuideView: View {
         .cornerRadius(10)
     }
 
-    private func copyCommand() {
+    private func copyCommand(id: String, command: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(androidInstallCommand, forType: .string)
-        copiedCommand = true
+        NSPasteboard.general.setString(command, forType: .string)
+        copiedId = id
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            copiedCommand = false
+            if copiedId == id {
+                copiedId = nil
+            }
         }
     }
 }
