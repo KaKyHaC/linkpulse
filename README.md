@@ -18,7 +18,7 @@
    ./scripts/setup-android-usb.sh
    ```
    (Устанавливает готовый бинарник `BetterTether` без отключения SIP и без kext.) После этого при включении USB-модема на смартфоне запускай `sudo nohup bettertether >/tmp/bettertether.log 2>&1 &`.
-3. **Bluetooth PAN (без кабеля и без программ — Android или iPhone):** создай пару Mac ↔ смартфон по Bluetooth, включи на смартфоне «Bluetooth-модем» / «Режим модема», а на Mac в *Системные настройки → Сеть → Bluetooth PAN* нажми «Подключить». Скорость ~1.5–3 Мбит/с, но работает из коробки!
+3. **Рекомендуемые связки:** 2 канала без доп. программ (*Wi-Fi + iPhone по USB*), либо 3 канала (*домашний Wi-Fi + iPhone по USB + Android по USB через BetterTether*). *(Bluetooth-модем / PAN удалён Apple начиная с macOS 12.)*
 
 ## Сборка (Universal Binary для Intel и Apple Silicon)
 ```bash

@@ -80,7 +80,7 @@ public struct SetupGuideView: View {
 
                         stepLine(
                             num: 5,
-                            text: "Альтернатива без терминала: скачай готовый BetterTether.dmg (живёт в трее) или используй подключение по Bluetooth ниже."
+                            text: "Альтернатива без терминала: скачай готовый BetterTether.dmg (живёт в трее) либо раздавай интернет с Android по Wi-Fi."
                         )
                     }
                     .padding(10)
@@ -88,17 +88,15 @@ public struct SetupGuideView: View {
                     .background(Color.primary.opacity(0.05))
                     .cornerRadius(10)
 
-                    // 3. Bluetooth PAN
+                    // 3. Recommended combinations
                     guideCard(
-                        icon: "antenna.radiowaves.left.and.right",
-                        title: "3. Подключение по Bluetooth (без кабеля и программ — Android / iPhone)",
+                        icon: "network",
+                        title: "3. Рекомендуемые связки (2–3 канала без разрывов)",
                         color: .purple,
                         steps: [
-                            "Создай пару Mac ↔ смартфон через Системные настройки → Bluetooth.",
-                            "На Android: Настройки → Точка доступа и модем → включи «Bluetooth-модем». На iPhone: Настройки → Режим модема → «Разрешать другим» (выключи Wi-Fi на смартфоне).",
-                            "На Mac: Системные настройки → Сеть → Bluetooth PAN (если его нет в списке — нажми «···» → Добавить службу → Bluetooth PAN) и нажми «Подключить» (либо в меню Bluetooth выбери «Подключиться к сети» рядом со смартфоном).",
-                            "Ограничения Bluetooth PAN: скорость около 1.5–3 Мбит/с (хватает для работы, чатов и звонков, но USB быстрее), и одновременно по Bluetooth PAN к Mac подключается 1 смартфон.",
-                            "Удобная связка на 3 канала без доп. программ: домашний Wi-Fi + iPhone по USB + Android по Bluetooth PAN — все 3 работают параллельно без разрывов."
+                            "2 канала без установки программ: домашний Wi-Fi + iPhone по USB (или Android по Wi-Fi + iPhone по USB — полная скорость обоих каналов).",
+                            "3 канала одновременно: домашний Wi-Fi + iPhone по USB + Android по USB через BetterTether — всё мониторится параллельно.",
+                            "Примечание про Bluetooth: начиная с macOS 12 Monterey Apple убрала системную поддержку Bluetooth-модема (Bluetooth PAN), поэтому для резервных каналов на Mac используются USB и Wi-Fi."
                         ]
                     )
 
