@@ -98,6 +98,20 @@ public struct SettingsView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
+                            } else if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 14,
+                                      !engine.isWiFiLocationAuthorized,
+                                      engine.channels.first(where: { $0.kind == .wifi })?.ssid == nil {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(l.wifiLocationHint)
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Button(l.allowWiFiLocationButton) {
+                                        engine.requestWiFiLocationAccess()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
                             }
                         }
 

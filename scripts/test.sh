@@ -5,14 +5,16 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SDK_PATH="$(xcrun --show-sdk-path)"
 BIN_OUT="/tmp/linkpulse_tests_bin"
 
-echo "==> Compiling unit tests..."
+ARCH="$(uname -m)"
+echo "==> Compiling unit tests ($ARCH)..."
 swiftc \
-  -target arm64-apple-macosx12.0 \
+  -target "${ARCH}-apple-macosx12.0" \
   -sdk "$SDK_PATH" \
   -framework AppKit \
   -framework SwiftUI \
   -framework Foundation \
   -framework CoreWLAN \
+  -framework CoreLocation \
   -framework SystemConfiguration \
   -framework UserNotifications \
   -framework Combine \

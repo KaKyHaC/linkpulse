@@ -119,6 +119,8 @@ To switch macOS network priority silently without prompting for your password on
 
 You can remove this rule in 1 click anytime from **Settings → Remove system rule**.
 
+> **Trade-off note:** Because LinkPulse is distributed as an ad-hoc signed app (without an Apple Developer ID / `SMAppService` privileged XPC helper), this `sudoers` rule allows your local user account to run `networksetup -ordernetworkservices` and `route -n ... default` without a password prompt. On a single-user Mac this is a practical trade-off; on shared machines, remove the rule when not needed.
+
 ---
 
 ## Running Tests

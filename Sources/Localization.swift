@@ -209,6 +209,12 @@ public struct L10n {
     }
     public var removeRuleButton: String { t("Remove system rule", "Видалити системне правило") }
     public var allowRuleButton: String { t("Allow auto-switching (one-time)", "Дозволити автоперемикання (1 раз)") }
+    public var wifiLocationHint: String {
+        t("macOS 14+ hides Wi-Fi SSID without Location access. You can still star any interface (🏠) on the dashboard without it.", "macOS 14+ приховує ім'я Wi-Fi без доступу до геолокації. Ви все одно можете позначити інтерфейс (🏠) на головному екрані без неї.")
+    }
+    public var allowWiFiLocationButton: String {
+        t("Allow Location for Wi-Fi SSID", "Дозволити геолокацію для імені Wi-Fi")
+    }
     public func secShort(_ s: Int) -> String { t("\(s)s", "\(s)с") }
     public func secFull(_ s: Int) -> String { t("\(s) sec", "\(s) сек") }
     public func packetsShort(_ n: Int) -> String { t("\(n) pkts", "\(n) пак.") }

@@ -322,6 +322,8 @@ public final class SettingsStore {
     private let defaults = UserDefaults.standard
     private let settingsKey = "com.barannik.linkpulse.settings.v1"
     private let originalOrderKey = "com.barannik.linkpulse.originalServiceOrder.v1"
+    private let didOverrideRouteKey = "com.barannik.linkpulse.didOverrideDefaultRoute.v1"
+    private let originalGatewayKey = "com.barannik.linkpulse.originalDefaultGateway.v1"
 
     public init() {}
 
@@ -348,6 +350,30 @@ public final class SettingsStore {
             defaults.set(order, forKey: originalOrderKey)
         } else {
             defaults.removeObject(forKey: originalOrderKey)
+        }
+    }
+
+    public func loadDidOverrideDefaultRoute() -> Bool {
+        defaults.bool(forKey: didOverrideRouteKey)
+    }
+
+    public func saveDidOverrideDefaultRoute(_ value: Bool) {
+        if value {
+            defaults.set(true, forKey: didOverrideRouteKey)
+        } else {
+            defaults.removeObject(forKey: didOverrideRouteKey)
+        }
+    }
+
+    public func loadOriginalDefaultGateway() -> String? {
+        defaults.string(forKey: originalGatewayKey)
+    }
+
+    public func saveOriginalDefaultGateway(_ gateway: String?) {
+        if let gateway = gateway, !gateway.isEmpty {
+            defaults.set(gateway, forKey: originalGatewayKey)
+        } else {
+            defaults.removeObject(forKey: originalGatewayKey)
         }
     }
 }

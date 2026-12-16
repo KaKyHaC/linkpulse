@@ -13,8 +13,10 @@ echo "Mac architecture: $ARCH"
 
 if [[ "$ARCH" == "arm64" ]]; then
   ASSET="bettertether-darwin-arm64.tar.gz"
+  EXPECTED_SHA256="1ef77c121e59b9c3d0f3277cc7d1c6af45df0c1242b5a6317f6d75ec716180a5"
 elif [[ "$ARCH" == "x86_64" ]]; then
   ASSET="bettertether-darwin-x64.tar.gz"
+  EXPECTED_SHA256="199023a11b265087caa4c2d868309c46f252d7d4eda50dc33dbfdf59cbb7df1b"
 else
   echo "Unsupported architecture: $ARCH"
   exit 1
@@ -26,6 +28,16 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "==> Downloading $ASSET..."
 curl -fL "$URL" -o "$TMP_DIR/$ASSET"
+
+ACTUAL_SHA256="$(shasum -a 256 "$TMP_DIR/$ASSET" | awk '{print $1}')"
+if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+  echo "Error: SHA-256 mismatch for $ASSET!"
+  echo "  Expected: $EXPECTED_SHA256"
+  echo "  Actual:   $ACTUAL_SHA256"
+  exit 1
+fi
+echo "==> SHA-256 verified ($ACTUAL_SHA256)."
+
 tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
 
 BIN_PATH="$(find "$TMP_DIR" -type f -perm +111 ! -name '*.tar.gz' | head -n 1)"

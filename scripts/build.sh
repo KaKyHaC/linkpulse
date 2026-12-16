@@ -30,6 +30,7 @@ FRAMEWORKS=(
   -framework AppKit
   -framework SwiftUI
   -framework CoreWLAN
+  -framework CoreLocation
   -framework SystemConfiguration
   -framework UserNotifications
   -framework Combine

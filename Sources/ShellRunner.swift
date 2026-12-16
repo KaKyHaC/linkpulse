@@ -7,6 +7,79 @@ public struct CommandResult {
     public let timedOut: Bool
 }
 
+private final class PipeBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func attach(to handle: FileHandle) {
+        handle.readabilityHandler = { [weak self] fh in
+            let chunk = fh.availableData
+            if chunk.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            self?.append(chunk)
+        }
+    }
+
+    func drainRemaining(from handle: FileHandle) -> Data {
+        handle.readabilityHandler = nil
+        let tail = handle.readDataToEndOfFile()
+        try? handle.close()
+        lock.lock()
+        defer { lock.unlock() }
+        if !tail.isEmpty {
+            data.append(tail)
+        }
+        return data
+    }
+
+    private func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+}
+
+private final class AsyncProcessState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var didTimeout = false
+    private var timer: DispatchSourceTimer?
+
+    func tryBeginCompletion() -> (shouldComplete: Bool, timer: DispatchSourceTimer?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return (false, nil) }
+        finished = true
+        let activeTimer = timer
+        timer = nil
+        return (true, activeTimer)
+    }
+
+    func markTimedOutIfNotFinished() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return false }
+        didTimeout = true
+        return true
+    }
+
+    func currentDidTimeout() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didTimeout
+    }
+
+    func attachTimer(_ newTimer: DispatchSourceTimer) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return false }
+        timer = newTimer
+        return true
+    }
+}
+
 public enum ShellRunner {
     public static func run(
         executable: String,
@@ -14,9 +87,86 @@ public enum ShellRunner {
         timeout: TimeInterval = 10.0
     ) async -> CommandResult {
         await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let result = runSync(executable: executable, arguments: arguments, timeout: timeout)
-                continuation.resume(returning: result)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = arguments
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            let outHandle = stdoutPipe.fileHandleForReading
+            let errHandle = stderrPipe.fileHandleForReading
+            let outBuffer = PipeBuffer()
+            let errBuffer = PipeBuffer()
+            outBuffer.attach(to: outHandle)
+            errBuffer.attach(to: errHandle)
+
+            let state = AsyncProcessState()
+
+            let complete = { (exitCode: Int32, timedOut: Bool) in
+                let (shouldComplete, activeTimer) = state.tryBeginCompletion()
+                guard shouldComplete else { return }
+                activeTimer?.cancel()
+
+                let outData = outBuffer.drainRemaining(from: outHandle)
+                let errData = errBuffer.drainRemaining(from: errHandle)
+                let stdout = String(data: outData, encoding: .utf8) ?? ""
+                let stderr = String(data: errData, encoding: .utf8) ?? ""
+
+                continuation.resume(returning: CommandResult(
+                    exitCode: timedOut ? -2 : exitCode,
+                    stdout: stdout,
+                    stderr: stderr,
+                    timedOut: timedOut
+                ))
+            }
+
+            process.terminationHandler = { proc in
+                complete(proc.terminationStatus, state.currentDidTimeout())
+            }
+
+            do {
+                try process.run()
+            } catch {
+                outHandle.readabilityHandler = nil
+                errHandle.readabilityHandler = nil
+                try? outHandle.close()
+                try? errHandle.close()
+                let (shouldComplete, _) = state.tryBeginCompletion()
+                if shouldComplete {
+                    continuation.resume(returning: CommandResult(
+                        exitCode: -1,
+                        stdout: "",
+                        stderr: error.localizedDescription,
+                        timedOut: false
+                    ))
+                }
+                return
+            }
+
+            let timeoutTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timeoutTimer.schedule(deadline: .now() + timeout)
+            timeoutTimer.setEventHandler {
+                guard state.markTimedOutIfNotFinished() else { return }
+
+                if process.isRunning {
+                    process.terminate()
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+                    if process.isRunning {
+                        kill(process.processIdentifier, SIGKILL)
+                    }
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.3) {
+                        complete(-2, true)
+                    }
+                }
+            }
+            if state.attachTimer(timeoutTimer) {
+                timeoutTimer.resume()
+            } else {
+                timeoutTimer.cancel()
             }
         }
     }
@@ -35,6 +185,13 @@ public enum ShellRunner {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
+        let outHandle = stdoutPipe.fileHandleForReading
+        let errHandle = stderrPipe.fileHandleForReading
+        let outBuffer = PipeBuffer()
+        let errBuffer = PipeBuffer()
+        outBuffer.attach(to: outHandle)
+        errBuffer.attach(to: errHandle)
+
         let doneSemaphore = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in
             doneSemaphore.signal()
@@ -43,6 +200,10 @@ public enum ShellRunner {
         do {
             try process.run()
         } catch {
+            outHandle.readabilityHandler = nil
+            errHandle.readabilityHandler = nil
+            try? outHandle.close()
+            try? errHandle.close()
             return CommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription, timedOut: false)
         }
 
@@ -58,8 +219,8 @@ public enum ShellRunner {
             }
         }
 
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        let outData = outBuffer.drainRemaining(from: outHandle)
+        let errData = errBuffer.drainRemaining(from: errHandle)
         let stdout = String(data: outData, encoding: .utf8) ?? ""
         let stderr = String(data: errData, encoding: .utf8) ?? ""
 

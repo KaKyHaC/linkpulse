@@ -1,5 +1,6 @@
 import Foundation
 import CoreWLAN
+import CoreLocation
 import SystemConfiguration
 import Darwin
 
@@ -27,6 +28,18 @@ public final class NetworkDiscovery {
     private var runLoopSource: CFRunLoopSource?
     private var onChangeHandler: (() -> Void)?
     private var debounceWorkItem: DispatchWorkItem?
+    private var cachedServices: [NetworkServiceEntry] = []
+    private var serviceOrderDirty = true
+    private var lastServiceFetchAt: Date?
+    private let locationHelper = WiFiLocationHelper()
+
+    public var isWiFiLocationAuthorized: Bool {
+        locationHelper.isAuthorized
+    }
+
+    public func requestWiFiLocationAccess() {
+        locationHelper.requestAuthorization()
+    }
 
     public init() {}
 
@@ -50,6 +63,7 @@ public final class NetworkDiscovery {
             guard let info = info else { return }
             let instance = Unmanaged<NetworkDiscovery>.fromOpaque(info).takeUnretainedValue()
             DispatchQueue.main.async {
+                instance.serviceOrderDirty = true
                 instance.debounceWorkItem?.cancel()
                 let work = DispatchWorkItem { [weak instance] in
                     instance?.onChangeHandler?()
@@ -90,49 +104,75 @@ public final class NetworkDiscovery {
     }
 
     public func discoverActiveInterfaces() async -> (interfaces: [DiscoveredInterface], allEnabledServices: [String]) {
-        async let serviceOrderResult = ShellRunner.run(
-            executable: "/usr/sbin/networksetup",
-            arguments: ["-listnetworkserviceorder"],
-            timeout: 5.0
-        )
+        let now = Date()
+        let needsServiceRefresh = serviceOrderDirty ||
+            cachedServices.isEmpty ||
+            lastServiceFetchAt == nil ||
+            now.timeIntervalSince(lastServiceFetchAt!) >= 60.0
+
         async let netstatResult = ShellRunner.run(
             executable: "/usr/sbin/netstat",
             arguments: ["-rn", "-f", "inet"],
             timeout: 5.0
         )
 
-        let (serviceOut, netstatOut) = await (serviceOrderResult, netstatResult)
-        let services = Self.parseNetworkServiceOrder(serviceOut.stdout)
+        let services: [NetworkServiceEntry]
+        if needsServiceRefresh {
+            let serviceOut = await ShellRunner.run(
+                executable: "/usr/sbin/networksetup",
+                arguments: ["-listnetworkserviceorder"],
+                timeout: 5.0
+            )
+            let parsed = Self.parseNetworkServiceOrder(serviceOut.stdout)
+            if !parsed.isEmpty {
+                cachedServices = parsed
+                serviceOrderDirty = false
+                lastServiceFetchAt = now
+            }
+            services = parsed.isEmpty ? cachedServices : parsed
+        } else {
+            services = cachedServices
+        }
+
+        let netstatOut = await netstatResult
         let routing = Self.parseRoutingGateways(netstatOut.stdout)
         let ipv4Map = Self.activeIPv4Addresses()
 
         var serviceByDevice: [String: NetworkServiceEntry] = [:]
         var enabledServiceNames: [String] = []
+        var enabledServiceEntries: [NetworkServiceEntry] = []
         for svc in services where svc.isEnabled {
             enabledServiceNames.append(svc.name)
+            enabledServiceEntries.append(svc)
             if !svc.device.isEmpty && serviceByDevice[svc.device] == nil {
                 serviceByDevice[svc.device] = svc
             }
         }
 
+        let activePhysical = Self.resolveActivePhysicalInterface(
+            routingDefault: routing.defaultInterface,
+            scPrimaryInterface: Self.scPrimaryIPv4Interface(),
+            enabledServices: enabledServiceEntries,
+            activeIPv4: ipv4Map
+        )
+
         var discovered: [DiscoveredInterface] = []
 
         for (iface, ip) in ipv4Map.sorted(by: { $0.key < $1.key }) {
+            if Self.isVPNInterface(iface) {
+                continue
+            }
             let svc = serviceByDevice[iface]
             let hwPort = svc?.hardwarePort
             let svcName = svc?.name
             let gateway = routing.gatewaysByInterface[iface]
-            // Skip idle system utun* interfaces that have no IPv4 default gateway
-            if iface.hasPrefix("utun") && gateway == nil {
-                continue
-            }
             let kind = Self.classifyInterface(
                 interfaceName: iface,
                 serviceName: svcName,
                 hardwarePort: hwPort
             )
             let ssid: String? = (kind == .wifi) ? await Self.currentWiFiSSID(interface: iface) : nil
-            let isDefault = (routing.defaultInterface == iface)
+            let isDefault = (activePhysical == iface)
 
             discovered.append(
                 DiscoveredInterface(
@@ -151,10 +191,53 @@ public final class NetworkDiscovery {
         return (discovered, enabledServiceNames)
     }
 
+    public static func isVPNInterface(_ name: String) -> Bool {
+        name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("ppp")
+    }
+
+    public static func resolveActivePhysicalInterface(
+        routingDefault: String?,
+        scPrimaryInterface: String?,
+        enabledServices: [NetworkServiceEntry],
+        activeIPv4: [String: String]
+    ) -> String? {
+        if let routingDefault = routingDefault,
+           !isVPNInterface(routingDefault),
+           activeIPv4[routingDefault] != nil {
+            return routingDefault
+        }
+        if let scPrimary = scPrimaryInterface,
+           !isVPNInterface(scPrimary),
+           activeIPv4[scPrimary] != nil {
+            return scPrimary
+        }
+        for svc in enabledServices.sorted(by: { $0.index < $1.index }) {
+            if !svc.device.isEmpty && !isVPNInterface(svc.device) && activeIPv4[svc.device] != nil {
+                return svc.device
+            }
+        }
+        return nil
+    }
+
+    private static func scPrimaryIPv4Interface() -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "com.barannik.linkpulse.reader" as CFString, nil, nil),
+              let dict = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
+              let primary = dict["PrimaryInterface"] as? String,
+              !primary.isEmpty else {
+            return nil
+        }
+        return primary
+    }
+
     public static func currentWiFiSSID(interface: String) async -> String? {
         if let cwSSID = CWWiFiClient.shared().interface(withName: interface)?.ssid(),
            !cwSSID.isEmpty {
             return cwSSID
+        }
+        // On macOS 14+, networksetup -getairportnetwork fails/returns redacted without Location Services.
+        // Avoid spawning an unnecessary process every cycle on macOS 14+.
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 14 {
+            return nil
         }
         let airportRes = await ShellRunner.run(
             executable: "/usr/sbin/networksetup",
@@ -190,8 +273,7 @@ public final class NetworkDiscovery {
             return .bluetooth
         }
         if combined.contains("android") || combined.contains("samsung") || combined.contains("rndis") ||
-            combined.contains("ncm") || combined.contains("tether") || interfaceName.hasPrefix("feth") ||
-            interfaceName.hasPrefix("utun") {
+            combined.contains("ncm") || combined.contains("tether") || interfaceName.hasPrefix("feth") {
             return .androidUSB
         }
         if combined.contains("ethernet") || combined.contains("lan") || combined.contains("ax88") ||
@@ -301,7 +383,7 @@ public final class NetworkDiscovery {
         }
         defer { freeifaddrs(ifaddrPointer) }
 
-        let ignoredPrefixes = ["lo", "awdl", "llw", "bridge", "anpi", "ap", "gif", "stf", "vmenet"]
+        let ignoredPrefixes = ["lo", "awdl", "llw", "bridge", "anpi", "ap", "gif", "stf", "vmenet", "utun", "ipsec", "ppp"]
 
         var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
         while let current = ptr {
@@ -331,5 +413,25 @@ public final class NetworkDiscovery {
         }
 
         return result
+    }
+}
+
+private final class WiFiLocationHelper: NSObject, CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+
+    override init() {
+        super.init()
+        manager.delegate = self
+    }
+
+    var isAuthorized: Bool {
+        let status = manager.authorizationStatus
+        return status == .authorizedAlways || status == .authorized
+    }
+
+    func requestAuthorization() {
+        DispatchQueue.main.async { [weak self] in
+            self?.manager.requestWhenInUseAuthorization()
+        }
     }
 }

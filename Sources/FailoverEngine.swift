@@ -5,6 +5,7 @@ public struct FailoverDecisionInput {
     public let mode: FailoverMode
     public let channels: [NetworkChannel]
     public let activeInterface: String?
+    public let freshlyProbedInterfaces: Set<String>
     public let emergencyBadStreak: Int
     public let betterCandidateStreak: [String: Int]
     public let homeHealthyStreak: Int
@@ -16,6 +17,7 @@ public struct FailoverDecisionInput {
         mode: FailoverMode,
         channels: [NetworkChannel],
         activeInterface: String?,
+        freshlyProbedInterfaces: Set<String>? = nil,
         emergencyBadStreak: Int,
         betterCandidateStreak: [String: Int],
         homeHealthyStreak: Int,
@@ -26,6 +28,7 @@ public struct FailoverDecisionInput {
         self.mode = mode
         self.channels = channels
         self.activeInterface = activeInterface
+        self.freshlyProbedInterfaces = freshlyProbedInterfaces ?? Set(channels.map { $0.interfaceName })
         self.emergencyBadStreak = emergencyBadStreak
         self.betterCandidateStreak = betterCandidateStreak
         self.homeHealthyStreak = homeHealthyStreak
@@ -64,6 +67,14 @@ public final class FailoverEngine: ObservableObject {
 
     public var l10n: L10n {
         L10n(lang: settings.language)
+    }
+
+    public var isWiFiLocationAuthorized: Bool {
+        discovery.isWiFiLocationAuthorized
+    }
+
+    public func requestWiFiLocationAccess() {
+        discovery.requestWiFiLocationAccess()
     }
 
     public var activeChannel: NetworkChannel? {
@@ -111,7 +122,7 @@ public final class FailoverEngine: ObservableObject {
 
     public func start() {
         notifier.requestAuthorizationIfNeeded()
-        isAuthorized = switcher.isAuthorized()
+        isAuthorized = switcher.refreshAuthorization()
 
         discovery.startWatching { [weak self] in
             Task { @MainActor [weak self] in
@@ -172,7 +183,7 @@ public final class FailoverEngine: ObservableObject {
 
     public func removeSystemAuthorization() async {
         _ = await switcher.removeSudoersRule()
-        isAuthorized = switcher.isAuthorized()
+        isAuthorized = switcher.refreshAuthorization()
     }
 
     public func runSpeedtestNow() {
@@ -419,6 +430,7 @@ public final class FailoverEngine: ObservableObject {
                 mode: mode,
                 channels: updatedChannels,
                 activeInterface: updatedChannels.first(where: { $0.isActive })?.interfaceName,
+                freshlyProbedInterfaces: Set(healthResults.keys),
                 emergencyBadStreak: emergencyBadStreak,
                 betterCandidateStreak: betterCandidateStreak,
                 homeHealthyStreak: homeHealthyStreak,
@@ -565,23 +577,25 @@ public final class FailoverEngine: ObservableObject {
         // 1. Home Wi-Fi Priority Failback
         var nextHomeStreak = input.homeHealthyStreak
         if !active.isHomeWiFi, let home = backups.first(where: { $0.isHomeWiFi }) {
-            let speedOK = (home.speedMbps ?? 0) >= 3.0 || (home.httpOK && (home.avgPingMs ?? 999) < 80)
-            let isHomeStable = home.httpOK && home.packetLossPct <= 2.0 && (home.avgPingMs ?? 999) < 150 && speedOK
-            if isHomeStable {
-                nextHomeStreak += 1
-                if nextHomeStreak >= 3 {
-                    let l = L10n(lang: input.settings.language)
-                    return FailoverDecisionOutput(
-                        targetInterface: home.interfaceName,
-                        reason: l.reasonHomeRecovered,
-                        isHomeFailback: true,
-                        nextEmergencyBadStreak: 0,
-                        nextBetterCandidateStreak: [:],
-                        nextHomeHealthyStreak: 0
-                    )
+            if input.freshlyProbedInterfaces.contains(home.interfaceName) {
+                let speedOK = (home.speedMbps ?? 0) >= 3.0 || (home.httpOK && (home.avgPingMs ?? 999) < 80)
+                let isHomeStable = home.httpOK && home.packetLossPct <= 2.0 && (home.avgPingMs ?? 999) < 150 && speedOK
+                if isHomeStable {
+                    nextHomeStreak += 1
+                    if nextHomeStreak >= 3 {
+                        let l = L10n(lang: input.settings.language)
+                        return FailoverDecisionOutput(
+                            targetInterface: home.interfaceName,
+                            reason: l.reasonHomeRecovered,
+                            isHomeFailback: true,
+                            nextEmergencyBadStreak: 0,
+                            nextBetterCandidateStreak: [:],
+                            nextHomeHealthyStreak: 0
+                        )
+                    }
+                } else {
+                    nextHomeStreak = 0
                 }
-            } else {
-                nextHomeStreak = 0
             }
         } else {
             nextHomeStreak = 0
@@ -594,30 +608,32 @@ public final class FailoverEngine: ObservableObject {
         }()
         let isActiveEmergency = !active.httpOK || active.packetLossPct >= input.settings.emergencyLossThresholdPct || active.status == .offline
         var nextEmergencyStreak = input.emergencyBadStreak
-        if isActiveEmergency {
-            nextEmergencyStreak += 1
-            if nextEmergencyStreak >= 2 && !inEmergencyCooldown {
-                if let bestBackup = backups
-                    .filter({ candidate in
-                        candidate.status != .offline &&
-                        candidate.score >= active.score + 15 &&
-                        (candidate.httpOK || candidate.packetLossPct <= active.packetLossPct - 20.0)
-                    })
-                    .sorted(by: { $0.score > $1.score })
-                    .first {
-                    let l = L10n(lang: input.settings.language)
-                    return FailoverDecisionOutput(
-                        targetInterface: bestBackup.interfaceName,
-                        reason: !active.httpOK ? l.reasonLinkLost : l.reasonPacketLoss(Int(active.packetLossPct)),
-                        isHomeFailback: bestBackup.isHomeWiFi,
-                        nextEmergencyBadStreak: 0,
-                        nextBetterCandidateStreak: [:],
-                        nextHomeHealthyStreak: nextHomeStreak
-                    )
+        if input.freshlyProbedInterfaces.contains(active.interfaceName) {
+            if isActiveEmergency {
+                nextEmergencyStreak += 1
+                if nextEmergencyStreak >= 2 && !inEmergencyCooldown {
+                    if let bestBackup = backups
+                        .filter({ candidate in
+                            candidate.status != .offline &&
+                            candidate.score >= active.score + 15 &&
+                            (candidate.httpOK || candidate.packetLossPct <= active.packetLossPct - 20.0)
+                        })
+                        .sorted(by: { $0.score > $1.score })
+                        .first {
+                        let l = L10n(lang: input.settings.language)
+                        return FailoverDecisionOutput(
+                            targetInterface: bestBackup.interfaceName,
+                            reason: !active.httpOK ? l.reasonLinkLost : l.reasonPacketLoss(Int(active.packetLossPct)),
+                            isHomeFailback: bestBackup.isHomeWiFi,
+                            nextEmergencyBadStreak: 0,
+                            nextBetterCandidateStreak: [:],
+                            nextHomeHealthyStreak: nextHomeStreak
+                        )
+                    }
                 }
+            } else {
+                nextEmergencyStreak = 0
             }
-        } else {
-            nextEmergencyStreak = 0
         }
 
         // 3. Smart Upgrade (anti-flap cooldown + consistent superiority over 4 cycles)
@@ -640,6 +656,10 @@ public final class FailoverEngine: ObservableObject {
 
         var chosenUpgrade: NetworkChannel?
         for candidate in backups {
+            guard input.freshlyProbedInterfaces.contains(candidate.interfaceName) else {
+                continue
+            }
+
             let scoreDiff = candidate.score - active.score
             let speedAdvantageOK: Bool = {
                 if let cSpeed = candidate.speedMbps, let aSpeed = active.speedMbps, aSpeed > 0.05 {

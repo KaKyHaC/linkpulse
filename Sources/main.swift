@@ -14,12 +14,19 @@ final class FloatingPopoverPanel: NSPanel {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private struct StatusDotCacheKey: Hashable {
+        let colorKey: Int
+        let frameIndex: Int?
+    }
+
     private var statusItem: NSStatusItem?
     private var panel: FloatingPopoverPanel?
     private var engine: FailoverEngine!
     private var cancellables = Set<AnyCancellable>()
     private var pulseTimer: Timer?
-    private var pulsePhase: CGFloat = 0.0
+    private var pulseFrameIndex: Int = 0
+    private let pulseFrameCount: Int = 12
+    private var statusDotCache: [StatusDotCacheKey: NSImage] = [:]
     private var globalMouseMonitor: Any?
     private var localKeyMonitor: Any?
 
@@ -35,7 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(togglePopover(_:))
             button.target = self
             button.imagePosition = .imageLeft
-            button.image = makeStatusDotImage(color: .systemGray, pulsePhase: nil)
+            button.image = cachedStatusDotImage(color: .systemGray, colorKey: -1, frameIndex: nil)
             button.title = " LinkPulse"
         }
         self.statusItem = item
@@ -189,13 +196,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _, _, _ in
                 self?.updateStatusItemTitle()
+                self?.updateStatusItemImage()
             }
             .store(in: &cancellables)
 
-        engine.$isProbing
+        engine.$isRunningSpeedtest
             .receive(on: RunLoop.main)
-            .sink { [weak self] probing in
-                self?.updatePulseAnimation(active: probing)
+            .sink { [weak self] running in
+                self?.updatePulseAnimation(active: running)
             }
             .store(in: &cancellables)
     }
@@ -204,40 +212,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updatePulseAnimation(active: Bool) {
         if active {
             if pulseTimer == nil {
-                pulsePhase = 0.0
-                pulseTimer = Timer.scheduledTimer(withTimeInterval: 0.065, repeats: true) { [weak self] _ in
+                pulseFrameIndex = 0
+                pulseTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
                     Task { @MainActor [weak self] in
                         guard let self = self else { return }
-                        self.pulsePhase = (self.pulsePhase + 0.08).truncatingRemainder(dividingBy: 1.0)
-                        self.updateStatusItemTitle()
+                        self.pulseFrameIndex = (self.pulseFrameIndex + 1) % self.pulseFrameCount
+                        self.updateStatusItemImage()
                     }
                 }
             }
         } else {
             pulseTimer?.invalidate()
             pulseTimer = nil
-            pulsePhase = 0.0
-            updateStatusItemTitle()
+            pulseFrameIndex = 0
+            updateStatusItemImage()
         }
+    }
+
+    @MainActor
+    private func updateStatusItemImage() {
+        guard let button = statusItem?.button else { return }
+        let frame: Int? = engine.isRunningSpeedtest ? pulseFrameIndex : nil
+        guard let active = engine.activeChannel else {
+            button.image = cachedStatusDotImage(color: .systemGray, colorKey: -1, frameIndex: frame)
+            return
+        }
+        let dotColor = HealthColor.nsColor(score: active.score, status: active.status)
+        let colorKey = active.status == .offline ? -2 : active.score
+        button.image = cachedStatusDotImage(color: dotColor, colorKey: colorKey, frameIndex: frame)
     }
 
     @MainActor
     private func updateStatusItemTitle() {
         guard let button = statusItem?.button else { return }
         guard let active = engine.activeChannel else {
-            button.image = makeStatusDotImage(
-                color: .systemGray,
-                pulsePhase: engine.isProbing ? pulsePhase : nil
-            )
             button.title = " LinkPulse"
             return
         }
-
-        let dotColor = HealthColor.nsColor(score: active.score, status: active.status)
-        button.image = makeStatusDotImage(
-            color: dotColor,
-            pulsePhase: engine.isProbing ? pulsePhase : nil
-        )
 
         let lockSuffix = (engine.mode == .locked) ? " 🔒" : (engine.mode == .paused ? " ⏸" : "")
         let metricStr: String = {
@@ -262,29 +273,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.attributedTitle = NSAttributedString(string: text, attributes: [.font: font])
     }
 
+    private func cachedStatusDotImage(color: NSColor, colorKey: Int, frameIndex: Int?) -> NSImage {
+        let key = StatusDotCacheKey(colorKey: colorKey, frameIndex: frameIndex)
+        if let existing = statusDotCache[key] {
+            return existing
+        }
+        if statusDotCache.count > 128 {
+            statusDotCache.removeAll(keepingCapacity: true)
+        }
+        let phase: CGFloat? = frameIndex.map { CGFloat($0) / CGFloat(pulseFrameCount) }
+        let image = makeStatusDotImage(color: color, pulsePhase: phase)
+        statusDotCache[key] = image
+        return image
+    }
+
     private func makeStatusDotImage(color: NSColor, pulsePhase: CGFloat?) -> NSImage {
         let size = NSSize(width: 13, height: 13)
-        let img = NSImage(size: size)
-        img.lockFocus()
-        let center = NSPoint(x: 6.5, y: 6.5)
+        let img = NSImage(size: size, flipped: false) { _ in
+            let center = NSPoint(x: 6.5, y: 6.5)
 
-        if let phase = pulsePhase {
-            let minR: CGFloat = 3.2
-            let maxR: CGFloat = 6.0
-            let r = minR + (maxR - minR) * phase
-            let alpha = (1.0 - phase) * 0.78
-            color.withAlphaComponent(alpha).setStroke()
-            let ring = NSBezierPath(ovalIn: NSRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-            ring.lineWidth = 1.4
-            ring.stroke()
-        } else {
-            color.withAlphaComponent(0.24).setFill()
-            NSBezierPath(ovalIn: NSRect(x: 1.5, y: 1.5, width: 10, height: 10)).fill()
+            if let phase = pulsePhase {
+                let minR: CGFloat = 3.2
+                let maxR: CGFloat = 6.0
+                let r = minR + (maxR - minR) * phase
+                let alpha = (1.0 - phase) * 0.78
+                color.withAlphaComponent(alpha).setStroke()
+                let ring = NSBezierPath(ovalIn: NSRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+                ring.lineWidth = 1.4
+                ring.stroke()
+            } else {
+                color.withAlphaComponent(0.24).setFill()
+                NSBezierPath(ovalIn: NSRect(x: 1.5, y: 1.5, width: 10, height: 10)).fill()
+            }
+
+            color.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 3.0, y: 3.0, width: 7, height: 7)).fill()
+            return true
         }
-
-        color.setFill()
-        NSBezierPath(ovalIn: NSRect(x: 3.0, y: 3.0, width: 7, height: 7)).fill()
-        img.unlockFocus()
         img.isTemplate = false
         return img
     }

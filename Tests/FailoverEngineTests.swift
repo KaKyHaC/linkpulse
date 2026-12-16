@@ -284,6 +284,104 @@ let lUk = L10n(lang: .uk)
 expect(!lEn.settingsTitle.isEmpty && !lUk.settingsTitle.isEmpty && lEn.settingsTitle != lUk.settingsTitle, "EN and UK localizations have distinct non-empty strings")
 expect(!lEn.quitAndRestore.isEmpty && !lUk.quitAndRestore.isEmpty && lEn.quitAndRestore != lUk.quitAndRestore, "EN and UK quit button strings differ")
 
+// 17. Test stale backup/home data does NOT advance streaks when omitted from freshlyProbedInterfaces
+let staleNow = Date()
+let staleActive = makeChannel(iface: "en5", service: "iPhone USB", kind: .iphoneUSB, isActive: true, score: 50, speed: 5.0)
+let staleHome = makeChannel(iface: "en0", service: "Wi-Fi", kind: .wifi, isActive: false, isHome: true, score: 92, ping: 15, loss: 0, httpOK: true, speed: 20.0)
+let staleDecision = FailoverEngine.evaluateFailoverDecision(
+    FailoverDecisionInput(
+        mode: .auto,
+        channels: [staleActive, staleHome],
+        activeInterface: "en5",
+        freshlyProbedInterfaces: ["en5"],
+        emergencyBadStreak: 0,
+        betterCandidateStreak: ["en0": 3],
+        homeHealthyStreak: 2,
+        lastSwitchAt: staleNow.addingTimeInterval(-120),
+        now: staleNow,
+        settings: .default
+    )
+)
+expect(staleDecision.targetInterface == nil, "stale backup/home metrics do not trigger switch")
+expect(staleDecision.nextHomeHealthyStreak == 2, "stale homeHealthyStreak stays unchanged at 2")
+expect(staleDecision.nextBetterCandidateStreak["en0"] == 3, "stale betterCandidateStreak stays unchanged at 3")
+
+let freshDecision = FailoverEngine.evaluateFailoverDecision(
+    FailoverDecisionInput(
+        mode: .auto,
+        channels: [staleActive, staleHome],
+        activeInterface: "en5",
+        freshlyProbedInterfaces: ["en5", "en0"],
+        emergencyBadStreak: 0,
+        betterCandidateStreak: ["en0": 3],
+        homeHealthyStreak: 2,
+        lastSwitchAt: staleNow.addingTimeInterval(-120),
+        now: staleNow,
+        settings: .default
+    )
+)
+expect(freshDecision.targetInterface == "en0" && freshDecision.isHomeFailback, "fresh home probe advances streak and triggers failback")
+
+// 18. Test VPN interface exclusion & classification
+expect(NetworkDiscovery.isVPNInterface("utun0") && NetworkDiscovery.isVPNInterface("ipsec0") && NetworkDiscovery.isVPNInterface("ppp0"), "isVPNInterface detects utun/ipsec/ppp")
+expect(!NetworkDiscovery.isVPNInterface("en0") && !NetworkDiscovery.isVPNInterface("feth0"), "isVPNInterface allows en0 and feth0")
+expect(NetworkDiscovery.classifyInterface(interfaceName: "utun3", serviceName: nil, hardwarePort: nil) != .androidUSB, "utun3 is not classified as Android USB")
+expect(NetworkDiscovery.classifyInterface(interfaceName: "feth0", serviceName: nil, hardwarePort: nil) == .androidUSB, "feth0 remains classified as Android USB")
+
+// 19. Test active physical interface resolution under full-tunnel VPN
+let vpnServices = [
+    NetworkServiceEntry(index: 1, name: "Wi-Fi", hardwarePort: "Wi-Fi", device: "en0", isEnabled: true),
+    NetworkServiceEntry(index: 2, name: "iPhone USB", hardwarePort: "iPhone USB", device: "en5", isEnabled: true)
+]
+let resolvedUnderVPN = NetworkDiscovery.resolveActivePhysicalInterface(
+    routingDefault: "utun3",
+    scPrimaryInterface: "en0",
+    enabledServices: vpnServices,
+    activeIPv4: ["en0": "192.168.1.10", "en5": "172.20.10.2"]
+)
+expect(resolvedUnderVPN == "en0", "resolveActivePhysicalInterface ignores utun3 and resolves en0")
+
+let resolvedFromOrder = NetworkDiscovery.resolveActivePhysicalInterface(
+    routingDefault: "utun3",
+    scPrimaryInterface: "utun3",
+    enabledServices: vpnServices,
+    activeIPv4: ["en5": "172.20.10.2"]
+)
+expect(resolvedFromOrder == "en5", "resolveActivePhysicalInterface falls back to service order when scPrimary is VPN")
+
+// 20. Test ShellRunner handles >128 KB stdout without pipe deadlock
+let largeSync = ShellRunner.runSync(
+    executable: "/bin/sh",
+    arguments: ["-c", "head -c 150000 /dev/zero | tr '\\0' 'A'"],
+    timeout: 5.0
+)
+expect(!largeSync.timedOut && largeSync.exitCode == 0 && largeSync.stdout.count == 150000, "ShellRunner.runSync reads 150KB without deadlock")
+
+final class AsyncResultBox: @unchecked Sendable {
+    var value: CommandResult?
+}
+let asyncSem = DispatchSemaphore(value: 0)
+let largeAsyncBox = AsyncResultBox()
+Task {
+    largeAsyncBox.value = await ShellRunner.run(
+        executable: "/bin/sh",
+        arguments: ["-c", "head -c 150000 /dev/zero | tr '\\0' 'B'"],
+        timeout: 5.0
+    )
+    asyncSem.signal()
+}
+_ = asyncSem.wait(timeout: .now() + 6.0)
+let largeAsyncRes = largeAsyncBox.value
+expect(largeAsyncRes != nil && !largeAsyncRes!.timedOut && largeAsyncRes!.exitCode == 0 && largeAsyncRes!.stdout.count == 150000, "ShellRunner.run reads 150KB without deadlock")
+
+// 21. Test NotificationManager.appleScriptArguments safely passes malicious strings via argv
+let evilTitle = "Wi-Fi\" & do shell script \"id"
+let evilBody = "Switched \\\"to\\\" link"
+let osaArgs = NotificationManager.appleScriptArguments(title: evilTitle, body: evilBody)
+let dashIdx = osaArgs.firstIndex(of: "--")
+expect(dashIdx != nil && osaArgs.count == dashIdx! + 3 && osaArgs[dashIdx! + 1] == evilBody && osaArgs[dashIdx! + 2] == evilTitle, "NotificationManager passes title/body safely via argv after --")
+expect(!osaArgs[..<(dashIdx ?? 0)].contains(where: { $0.contains("shell script") }), "osascript script body contains no interpolated payload")
+
 if failures > 0 {
     fputs("Total failures: \(failures)\n", stderr)
     exit(1)

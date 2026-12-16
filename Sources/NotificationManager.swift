@@ -13,6 +13,15 @@ public final class NotificationManager {
         }
     }
 
+    public static func appleScriptArguments(title: String, body: String) -> [String] {
+        [
+            "-e", "on run argv",
+            "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+            "-e", "end run",
+            "--", body, title
+        ]
+    }
+
     public func send(title: String, body: String) {
         if Bundle.main.bundleIdentifier != nil && permissionGranted {
             let content = UNMutableNotificationContent()
@@ -29,12 +38,11 @@ public final class NotificationManager {
         }
 
         // Graceful fallback when running unbundled or before UN authorization
-        let safeTitle = title.replacingOccurrences(of: "\"", with: "\\\"")
-        let safeBody = body.replacingOccurrences(of: "\"", with: "\\\"")
+        let args = Self.appleScriptArguments(title: title, body: body)
         DispatchQueue.global(qos: .utility).async {
             _ = ShellRunner.runSync(
                 executable: "/usr/bin/osascript",
-                arguments: ["-e", "display notification \"\(safeBody)\" with title \"\(safeTitle)\""],
+                arguments: args,
                 timeout: 3.0
             )
         }

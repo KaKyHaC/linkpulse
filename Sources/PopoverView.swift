@@ -259,13 +259,13 @@ public struct PopoverView: View {
         let chartPoints: [ChartPoint] = ch.history.compactMap { sample in
             switch chartMetric {
             case .score:
-                return ChartPoint(timestamp: sample.timestamp, value: Double(sample.score))
+                return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: Double(sample.score))
             case .ping:
                 guard let v = sample.avgPingMs else { return nil }
-                return ChartPoint(timestamp: sample.timestamp, value: v)
+                return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: v)
             case .speed:
                 guard let v = sample.speedMbps else { return nil }
-                return ChartPoint(timestamp: sample.timestamp, value: v)
+                return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: v)
             }
         }
         let chartUnit: String = {
