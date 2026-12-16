@@ -131,22 +131,8 @@ public struct PopoverView: View {
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 4) {
-                let activeScore = engine.activeChannel?.score ?? 0
-                let activeStatus = engine.activeChannel?.status ?? .probing
-                PulsingStatusDot(
-                    color: HealthColor.swiftUIColor(score: activeScore, status: activeStatus),
-                    isProbing: engine.isProbing,
-                    size: 8
-                )
-                Text("LinkPulse")
-                    .font(.system(size: 14, weight: .bold))
-            }
-
-            Spacer()
-
-            // Icon-only mode selector with tooltips
+        ZStack {
+            // Centered 3-mode pill
             HStack(spacing: 2) {
                 modeIconButton(
                     targetMode: .auto,
@@ -168,30 +154,48 @@ public struct PopoverView: View {
             .background(Color.primary.opacity(0.08))
             .cornerRadius(7)
 
-            Button(action: { engine.runSpeedtestNow() }) {
-                Image(systemName: "bolt.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(engine.isRunningSpeedtest ? .yellow : .primary)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Замерить скорость всех каналов сейчас")
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    let activeScore = engine.activeChannel?.score ?? 0
+                    let activeStatus = engine.activeChannel?.status ?? .probing
+                    PulsingStatusDot(
+                        color: HealthColor.swiftUIColor(score: activeScore, status: activeStatus),
+                        isProbing: engine.isProbing,
+                        size: 8
+                    )
+                    Text("LinkPulse")
+                        .font(.system(size: 14, weight: .bold))
+                }
 
-            Button(action: { tab = .guide }) {
-                Image(systemName: "questionmark.circle")
-                    .font(.system(size: 12))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Справка и советы по подключению")
+                Spacer()
 
-            Button(action: { tab = .settings }) {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 12))
+                HStack(spacing: 6) {
+                    Button(action: { engine.runSpeedtestNow() }) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(engine.isRunningSpeedtest ? .yellow : .primary)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Замерить скорость всех каналов сейчас")
+
+                    Button(action: { tab = .guide }) {
+                        Image(systemName: "questionmark.circle")
+                            .font(.system(size: 12))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Справка и советы по подключению")
+
+                    Button(action: { tab = .settings }) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 12))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Настройки")
+                }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Настройки")
         }
     }
 
