@@ -1,0 +1,322 @@
+import Foundation
+import CoreWLAN
+import SystemConfiguration
+import Darwin
+
+public struct NetworkServiceEntry: Equatable {
+    public let index: Int
+    public let name: String
+    public let hardwarePort: String
+    public let device: String
+    public let isEnabled: Bool
+}
+
+public struct DiscoveredInterface: Equatable {
+    public let interfaceName: String
+    public let serviceName: String?
+    public let hardwarePort: String?
+    public let ipAddress: String
+    public let gateway: String?
+    public let ssid: String?
+    public let kind: ChannelKind
+    public let isPrimaryDefaultRoute: Bool
+}
+
+public final class NetworkDiscovery {
+    private var dynamicStore: SCDynamicStore?
+    private var runLoopSource: CFRunLoopSource?
+    private var onChangeHandler: (() -> Void)?
+
+    public init() {}
+
+    deinit {
+        stopWatching()
+    }
+
+    public func startWatching(onChange: @escaping () -> Void) {
+        stopWatching()
+        self.onChangeHandler = onChange
+
+        var context = SCDynamicStoreContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+
+        let callback: SCDynamicStoreCallBack = { _, _, info in
+            guard let info = info else { return }
+            let instance = Unmanaged<NetworkDiscovery>.fromOpaque(info).takeUnretainedValue()
+            DispatchQueue.main.async {
+                instance.onChangeHandler?()
+            }
+        }
+
+        guard let store = SCDynamicStoreCreate(nil, "com.barannik.linkpulse.watcher" as CFString, callback, &context) else {
+            return
+        }
+
+        let patterns = [
+            "State:/Network/Global/IPv4",
+            "State:/Network/Interface/.*/IPv4",
+            "State:/Network/Interface/.*/AirPort",
+            "Setup:/Network/Service/.*"
+        ] as CFArray
+
+        SCDynamicStoreSetNotificationKeys(store, nil, patterns)
+        if let source = SCDynamicStoreCreateRunLoopSource(nil, store, 0) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            self.runLoopSource = source
+        }
+        self.dynamicStore = store
+    }
+
+    public func stopWatching() {
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            runLoopSource = nil
+        }
+        dynamicStore = nil
+        onChangeHandler = nil
+    }
+
+    public func discoverActiveInterfaces() async -> (interfaces: [DiscoveredInterface], allEnabledServices: [String]) {
+        async let serviceOrderResult = ShellRunner.run(
+            executable: "/usr/sbin/networksetup",
+            arguments: ["-listnetworkserviceorder"],
+            timeout: 5.0
+        )
+        async let netstatResult = ShellRunner.run(
+            executable: "/usr/sbin/netstat",
+            arguments: ["-rn", "-f", "inet"],
+            timeout: 5.0
+        )
+
+        let (serviceOut, netstatOut) = await (serviceOrderResult, netstatResult)
+        let services = Self.parseNetworkServiceOrder(serviceOut.stdout)
+        let routing = Self.parseRoutingGateways(netstatOut.stdout)
+        let ipv4Map = Self.activeIPv4Addresses()
+
+        var serviceByDevice: [String: NetworkServiceEntry] = [:]
+        var enabledServiceNames: [String] = []
+        for svc in services where svc.isEnabled {
+            enabledServiceNames.append(svc.name)
+            if !svc.device.isEmpty && serviceByDevice[svc.device] == nil {
+                serviceByDevice[svc.device] = svc
+            }
+        }
+
+        var discovered: [DiscoveredInterface] = []
+
+        for (iface, ip) in ipv4Map.sorted(by: { $0.key < $1.key }) {
+            let svc = serviceByDevice[iface]
+            let hwPort = svc?.hardwarePort
+            let svcName = svc?.name
+            let gateway = routing.gatewaysByInterface[iface]
+            let kind = Self.classifyInterface(
+                interfaceName: iface,
+                serviceName: svcName,
+                hardwarePort: hwPort
+            )
+            let ssid: String? = (kind == .wifi) ? Self.currentWiFiSSID(interface: iface) : nil
+            let isDefault = (routing.defaultInterface == iface)
+
+            discovered.append(
+                DiscoveredInterface(
+                    interfaceName: iface,
+                    serviceName: svcName,
+                    hardwarePort: hwPort,
+                    ipAddress: ip,
+                    gateway: gateway,
+                    ssid: ssid,
+                    kind: kind,
+                    isPrimaryDefaultRoute: isDefault
+                )
+            )
+        }
+
+        return (discovered, enabledServiceNames)
+    }
+
+    public static func currentWiFiSSID(interface: String) -> String? {
+        if let cwSSID = CWWiFiClient.shared().interface(withName: interface)?.ssid(),
+           !cwSSID.isEmpty {
+            return cwSSID
+        }
+        let airportRes = ShellRunner.runSync(
+            executable: "/usr/sbin/networksetup",
+            arguments: ["-getairportnetwork", interface],
+            timeout: 3.0
+        )
+        if airportRes.exitCode == 0 {
+            let trimmed = airportRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let range = trimmed.range(of: "Current Wi-Fi Network: ") {
+                let candidate = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty && candidate != "<redacted>" {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func classifyInterface(
+        interfaceName: String,
+        serviceName: String?,
+        hardwarePort: String?
+    ) -> ChannelKind {
+        let combined = "\(serviceName ?? "") \(hardwarePort ?? "")".lowercased()
+
+        if combined.contains("iphone") || combined.contains("ipad") {
+            return .iphoneUSB
+        }
+        if combined.contains("wi-fi") || combined.contains("airport") || interfaceName == "en0" {
+            return .wifi
+        }
+        if combined.contains("bluetooth") {
+            return .bluetooth
+        }
+        if combined.contains("android") || combined.contains("samsung") || combined.contains("rndis") ||
+            combined.contains("ncm") || combined.contains("tether") || interfaceName.hasPrefix("feth") {
+            return .androidUSB
+        }
+        if combined.contains("ethernet") || combined.contains("lan") || combined.contains("ax88") ||
+            combined.contains("realtek") || combined.contains("usb 10/100") {
+            return .ethernet
+        }
+        if interfaceName.hasPrefix("en") {
+            return .ethernet
+        }
+        return .other
+    }
+
+    public static func parseNetworkServiceOrder(_ output: String) -> [NetworkServiceEntry] {
+        var results: [NetworkServiceEntry] = []
+        let lines = output.components(separatedBy: .newlines)
+
+        var currentIndex: Int?
+        var currentName: String?
+        var currentEnabled = true
+
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+
+            // Match "(1) Wi-Fi" or "(*) Disabled Service"
+            if !line.hasPrefix("(Hardware Port:"), line.hasPrefix("("), let closeParen = line.firstIndex(of: ")") {
+                let inside = String(line[line.index(after: line.startIndex)..<closeParen])
+                let afterParen = String(line[line.index(after: closeParen)...]).trimmingCharacters(in: .whitespaces)
+
+                if inside == "*" {
+                    currentIndex = nil
+                    currentName = afterParen
+                    currentEnabled = false
+                } else if let idx = Int(inside) {
+                    currentIndex = idx
+                    currentName = afterParen
+                    currentEnabled = true
+                }
+                continue
+            }
+
+            // Match "(Hardware Port: Wi-Fi, Device: en0)"
+            if line.hasPrefix("(Hardware Port:"), let svcName = currentName {
+                var inner = line
+                if inner.hasPrefix("(") { inner.removeFirst() }
+                if inner.hasSuffix(")") { inner.removeLast() }
+
+                var hwPort = ""
+                var device = ""
+                if let devRange = inner.range(of: ", Device:") {
+                    let portPart = String(inner[..<devRange.lowerBound])
+                    hwPort = portPart.replacingOccurrences(of: "Hardware Port:", with: "").trimmingCharacters(in: .whitespaces)
+                    device = String(inner[devRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                }
+
+                results.append(
+                    NetworkServiceEntry(
+                        index: currentIndex ?? 999,
+                        name: svcName,
+                        hardwarePort: hwPort,
+                        device: device,
+                        isEnabled: currentEnabled
+                    )
+                )
+                currentIndex = nil
+                currentName = nil
+                currentEnabled = true
+            }
+        }
+
+        return results
+    }
+
+    public static func parseRoutingGateways(_ output: String) -> (defaultInterface: String?, gatewaysByInterface: [String: String]) {
+        var defaultIface: String?
+        var gateways: [String: String] = [:]
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let parts = rawLine.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard parts.count >= 4 else { continue }
+            let dest = parts[0]
+            let gw = parts[1]
+            let flags = parts[2]
+            let iface = parts[3]
+
+            guard dest == "default" else { continue }
+            let isIPv4 = gw.split(separator: ".").count == 4
+            guard isIPv4 else { continue }
+
+            // Unscoped default route does not carry 'I' (IFSCOPE) flag
+            if !flags.contains("I") && defaultIface == nil {
+                defaultIface = iface
+            }
+            if gateways[iface] == nil {
+                gateways[iface] = gw
+            }
+        }
+
+        return (defaultIface, gateways)
+    }
+
+    public static func activeIPv4Addresses() -> [String: String] {
+        var result: [String: String] = [:]
+        var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPointer) == 0, let firstAddr = ifaddrPointer else {
+            return result
+        }
+        defer { freeifaddrs(ifaddrPointer) }
+
+        let ignoredPrefixes = ["lo", "awdl", "llw", "bridge", "utun", "anpi", "ap", "gif", "stf", "vmenet"]
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let interface = current.pointee
+            let flags = Int32(interface.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isRunning = (flags & IFF_RUNNING) != 0
+            let name = String(cString: interface.ifa_name)
+
+            if isUp && isRunning,
+               !ignoredPrefixes.contains(where: { name.hasPrefix($0) }),
+               let addr = interface.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+
+                var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let saLen = socklen_t(addr.pointee.sa_len)
+                if getnameinfo(addr, saLen, &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostname)
+                    if !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") {
+                        if result[name] == nil {
+                            result[name] = ip
+                        }
+                    }
+                }
+            }
+            ptr = interface.ifa_next
+        }
+
+        return result
+    }
+}

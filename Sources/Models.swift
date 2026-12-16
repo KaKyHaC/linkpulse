@@ -1,0 +1,245 @@
+import Foundation
+
+public enum ChannelKind: String, Codable, Equatable {
+    case wifi
+    case iphoneUSB
+    case androidUSB
+    case ethernet
+    case bluetooth
+    case other
+
+    public var systemImage: String {
+        switch self {
+        case .wifi: return "wifi"
+        case .iphoneUSB: return "iphone"
+        case .androidUSB: return "cable.connector"
+        case .ethernet: return "network"
+        case .bluetooth: return "antenna.radiowaves.left.and.right"
+        case .other: return "waveform.path.ecg"
+        }
+    }
+
+    public var defaultShortLabel: String {
+        switch self {
+        case .wifi: return "Wi-Fi"
+        case .iphoneUSB: return "iPhone"
+        case .androidUSB: return "Android"
+        case .ethernet: return "Ethernet"
+        case .bluetooth: return "Bluetooth"
+        case .other: return "Сеть"
+        }
+    }
+}
+
+public enum ChannelStatus: String, Codable, Equatable {
+    case healthy
+    case degraded
+    case offline
+    case probing
+
+    public var label: String {
+        switch self {
+        case .healthy: return "Отлично"
+        case .degraded: return "Слабо"
+        case .offline: return "Нет сети"
+        case .probing: return "Проверка"
+        }
+    }
+}
+
+public struct ProbeSample: Identifiable, Codable, Equatable {
+    public let id: UUID
+    public let timestamp: Date
+    public let avgPingMs: Double?
+    public let jitterMs: Double?
+    public let packetLossPct: Double
+    public let httpOK: Bool
+    public let ttfbMs: Double?
+    public let speedMbps: Double?
+    public let score: Int
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        avgPingMs: Double?,
+        jitterMs: Double?,
+        packetLossPct: Double,
+        httpOK: Bool,
+        ttfbMs: Double?,
+        speedMbps: Double?,
+        score: Int
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.avgPingMs = avgPingMs
+        self.jitterMs = jitterMs
+        self.packetLossPct = packetLossPct
+        self.httpOK = httpOK
+        self.ttfbMs = ttfbMs
+        self.speedMbps = speedMbps
+        self.score = score
+    }
+}
+
+public struct NetworkChannel: Identifiable, Equatable {
+    public var id: String { interfaceName }
+    public let interfaceName: String
+    public let serviceName: String?
+    public let ipAddress: String
+    public let gateway: String?
+    public let ssid: String?
+    public let kind: ChannelKind
+    public var customName: String?
+    public var isActive: Bool
+    public var isHomeWiFi: Bool
+    public var status: ChannelStatus
+    public var score: Int
+    public var avgPingMs: Double?
+    public var jitterMs: Double?
+    public var packetLossPct: Double
+    public var httpOK: Bool
+    public var ttfbMs: Double?
+    public var speedMbps: Double?
+    public var lastSpeedTestAt: Date?
+    public var lastProbeAt: Date?
+    public var history: [ProbeSample]
+
+    public var displayName: String {
+        if let custom = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        if kind == .wifi, let ssid = ssid, !ssid.isEmpty {
+            return ssid
+        }
+        if let serviceName = serviceName, !serviceName.isEmpty {
+            return serviceName
+        }
+        if kind == .androidUSB {
+            return "Android USB (\(interfaceName))"
+        }
+        return interfaceName
+    }
+
+    public var menuBarShortName: String {
+        if let custom = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return String(custom.prefix(12))
+        }
+        switch kind {
+        case .wifi:
+            return "Wi-Fi"
+        case .iphoneUSB:
+            return "iPhone"
+        case .androidUSB:
+            return "Android"
+        case .ethernet:
+            return "LAN"
+        case .bluetooth:
+            return "BT"
+        case .other:
+            return interfaceName
+        }
+    }
+
+    public var isSwitchable: Bool {
+        if serviceName != nil { return true }
+        return gateway != nil
+    }
+}
+
+public enum FailoverMode: String, Codable, CaseIterable, Identifiable {
+    case auto = "Авто"
+    case locked = "Фикс"
+    case paused = "Пауза"
+
+    public var id: String { rawValue }
+}
+
+public enum SpeedtestIntervalOption: Int, Codable, CaseIterable, Identifiable {
+    case oneMinute = 60
+    case twoMinutes = 120
+    case fiveMinutes = 300
+    case manualOnly = 0
+
+    public var id: Int { rawValue }
+
+    public var title: String {
+        switch self {
+        case .oneMinute: return "1 мин"
+        case .twoMinutes: return "2 мин"
+        case .fiveMinutes: return "5 мин"
+        case .manualOnly: return "Вручную"
+        }
+    }
+}
+
+public struct SwitchEvent: Identifiable, Codable, Equatable {
+    public let id: UUID
+    public let timestamp: Date
+    public let fromName: String
+    public let toName: String
+    public let reason: String
+
+    public init(id: UUID = UUID(), timestamp: Date = Date(), fromName: String, toName: String, reason: String) {
+        self.id = id
+        self.timestamp = timestamp
+        self.fromName = fromName
+        self.toName = toName
+        self.reason = reason
+    }
+}
+
+public struct AppSettings: Codable, Equatable {
+    public var homeWiFiSSID: String
+    public var speedtestIntervalSec: Int
+    public var compactMenuBar: Bool
+    public var emergencyLossThresholdPct: Double
+    public var smartUpgradeScoreDelta: Int
+    public var antiFlapCooldownSec: TimeInterval
+    public var customNamesByKey: [String: String]
+    public var manualHomeInterfaces: [String]
+
+    public static let `default` = AppSettings(
+        homeWiFiSSID: "",
+        speedtestIntervalSec: 120,
+        compactMenuBar: false,
+        emergencyLossThresholdPct: 20.0,
+        smartUpgradeScoreDelta: 20,
+        antiFlapCooldownSec: 45.0,
+        customNamesByKey: [:],
+        manualHomeInterfaces: []
+    )
+}
+
+public final class SettingsStore {
+    private let defaults = UserDefaults.standard
+    private let settingsKey = "com.barannik.linkpulse.settings.v1"
+    private let originalOrderKey = "com.barannik.linkpulse.originalServiceOrder.v1"
+
+    public init() {}
+
+    public func loadSettings() -> AppSettings {
+        guard let data = defaults.data(forKey: settingsKey),
+              let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) else {
+            return .default
+        }
+        return decoded
+    }
+
+    public func saveSettings(_ settings: AppSettings) {
+        if let data = try? JSONEncoder().encode(settings) {
+            defaults.set(data, forKey: settingsKey)
+        }
+    }
+
+    public func loadOriginalServiceOrder() -> [String]? {
+        defaults.stringArray(forKey: originalOrderKey)
+    }
+
+    public func saveOriginalServiceOrder(_ order: [String]?) {
+        if let order = order {
+            defaults.set(order, forKey: originalOrderKey)
+        } else {
+            defaults.removeObject(forKey: originalOrderKey)
+        }
+    }
+}

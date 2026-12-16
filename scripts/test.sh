@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SDK_PATH="$(xcrun --show-sdk-path)"
+BIN_OUT="/tmp/linkpulse_tests_bin"
+
+echo "==> Compiling unit tests..."
+swiftc \
+  -target arm64-apple-macosx12.0 \
+  -sdk "$SDK_PATH" \
+  -framework Foundation \
+  -framework CoreWLAN \
+  -framework SystemConfiguration \
+  -framework UserNotifications \
+  -framework Combine \
+  "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/ShellRunner.swift" \
+  "$ROOT_DIR/Sources/NetworkDiscovery.swift" \
+  "$ROOT_DIR/Sources/InterfaceProber.swift" \
+  "$ROOT_DIR/Sources/RouteSwitcher.swift" \
+  "$ROOT_DIR/Sources/NotificationManager.swift" \
+  "$ROOT_DIR/Sources/FailoverEngine.swift" \
+  "$ROOT_DIR/Tests/FailoverEngineTests.swift" \
+  -o "$BIN_OUT"
+
+echo "==> Running unit tests..."
+"$BIN_OUT"
+rm -f "$BIN_OUT"
