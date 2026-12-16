@@ -13,11 +13,11 @@
 
 ## Как подключить смартфоны по USB
 1. **iPhone (Intel и Apple Silicon):** работает **из коробки** — подключи кабелем, нажми «Доверять», включи «Режим модема» и в *Системные настройки → Сеть → iPhone USB* сними галочку «Отключить, если не используется».
-2. **Android (Intel и Apple Silicon):** для RNDIS USB-модема запусти один раз:
+2. **Android (Intel и Apple Silicon):** для RNDIS USB-модема запусти один раз (без Xcode и без Homebrew):
    ```bash
    ./scripts/setup-android-usb.sh
    ```
-   (Устанавливает `TetherKit` без отключения SIP и без kext.) После этого при включении USB-модема на смартфоне запускай `sudo tetherkit-cli`.
+   (Устанавливает готовый бинарник `BetterTether` без отключения SIP и без kext.) После этого при включении USB-модема на смартфоне запускай `sudo bettertether`.
 
 ## Сборка (Universal Binary для Intel и Apple Silicon)
 ```bash

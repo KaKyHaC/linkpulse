@@ -122,6 +122,10 @@ public final class NetworkDiscovery {
             let hwPort = svc?.hardwarePort
             let svcName = svc?.name
             let gateway = routing.gatewaysByInterface[iface]
+            // Skip idle system utun* interfaces that have no IPv4 default gateway
+            if iface.hasPrefix("utun") && gateway == nil {
+                continue
+            }
             let kind = Self.classifyInterface(
                 interfaceName: iface,
                 serviceName: svcName,
@@ -186,7 +190,8 @@ public final class NetworkDiscovery {
             return .bluetooth
         }
         if combined.contains("android") || combined.contains("samsung") || combined.contains("rndis") ||
-            combined.contains("ncm") || combined.contains("tether") || interfaceName.hasPrefix("feth") {
+            combined.contains("ncm") || combined.contains("tether") || interfaceName.hasPrefix("feth") ||
+            interfaceName.hasPrefix("utun") {
             return .androidUSB
         }
         if combined.contains("ethernet") || combined.contains("lan") || combined.contains("ax88") ||
@@ -296,7 +301,7 @@ public final class NetworkDiscovery {
         }
         defer { freeifaddrs(ifaddrPointer) }
 
-        let ignoredPrefixes = ["lo", "awdl", "llw", "bridge", "utun", "anpi", "ap", "gif", "stf", "vmenet"]
+        let ignoredPrefixes = ["lo", "awdl", "llw", "bridge", "anpi", "ap", "gif", "stf", "vmenet"]
 
         var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
         while let current = ptr {

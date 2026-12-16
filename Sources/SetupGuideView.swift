@@ -5,7 +5,7 @@ public struct SetupGuideView: View {
     public let onBack: () -> Void
     @State private var copiedCommand = false
 
-    private let tetherKitCommand = "brew install XiaoMiku01/tap/tetherkit-cli"
+    private let androidInstallCommand = "curl -fsSL https://github.com/s4wbvnny/BetterTether/releases/download/v0.9.3/bettertether-darwin-$(uname -m | sed 's/x86_64/x64/').tar.gz | tar -xz -C /tmp && sudo mkdir -p /usr/local/bin && sudo mv /tmp/bettertether-darwin-* /usr/local/bin/bettertether && sudo bettertether"
 
     public init(onBack: @escaping () -> Void) {
         self.onBack = onBack
@@ -53,13 +53,13 @@ public struct SetupGuideView: View {
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
 
-                        Text("Некоторые Android-смартфоны работают через CDC-NCM из коробки, но большинство используют RNDIS. На macOS ставится бесплатный user-space мост TetherKit (без отключения SIP и без перезагрузки):")
+                        Text("Некоторые Android-смартфоны работают через CDC-NCM из коробки, но большинство используют RNDIS. Для них ставится бесплатный готовый бинарник BetterTether (работает на Intel и Apple Silicon без Xcode, Homebrew и отключения SIP):")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
 
                         HStack(spacing: 6) {
-                            Text(tetherKitCommand)
+                            Text(androidInstallCommand)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -78,7 +78,7 @@ public struct SetupGuideView: View {
                             .buttonStyle(.bordered)
                         }
 
-                        Text("После установки включи на Android «USB-модем» и запусти: sudo tetherkit-cli. Альтернатива без установки: подключи Android через «Bluetooth-модем» или Wi-Fi-точку доступа.")
+                        Text("После первого запуска достаточно включать на Android «USB-модем» и запускать: sudo bettertether. Альтернатива без установки: «Bluetooth-модем» или Wi-Fi-точка доступа.")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -146,7 +146,7 @@ public struct SetupGuideView: View {
 
     private func copyCommand() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(tetherKitCommand, forType: .string)
+        NSPasteboard.general.setString(androidInstallCommand, forType: .string)
         copiedCommand = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
             copiedCommand = false
