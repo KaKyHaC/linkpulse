@@ -11,6 +11,7 @@ SDK_PATH="$(xcrun --show-sdk-path)"
 
 SOURCES=(
   "$ROOT_DIR/Sources/Models.swift"
+  "$ROOT_DIR/Sources/HealthColor.swift"
   "$ROOT_DIR/Sources/ShellRunner.swift"
   "$ROOT_DIR/Sources/NetworkDiscovery.swift"
   "$ROOT_DIR/Sources/InterfaceProber.swift"

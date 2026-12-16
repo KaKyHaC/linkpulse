@@ -7,6 +7,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var popover: NSPopover?
     private var engine: FailoverEngine!
     private var cancellables = Set<AnyCancellable>()
+    private var pulseTimer: Timer?
+    private var pulsePhase: CGFloat = 0.0
 
     @MainActor
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -18,14 +20,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(togglePopover(_:))
             button.target = self
             button.imagePosition = .imageLeft
-            button.image = makeStatusDotImage(color: .systemGray)
+            button.image = makeStatusDotImage(color: .systemGray, pulsePhase: nil)
             button.title = " LinkPulse"
         }
         self.statusItem = item
 
         let pop = NSPopover()
         pop.behavior = .transient
-        pop.contentSize = NSSize(width: 396, height: 590)
+        pop.contentSize = NSSize(width: 404, height: 610)
         pop.contentViewController = NSHostingController(
             rootView: PopoverView(
                 engine: engine,
@@ -42,6 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     func applicationWillTerminate(_ notification: Notification) {
+        pulseTimer?.invalidate()
+        pulseTimer = nil
         engine?.shutdownAndRestore()
     }
 
@@ -59,6 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     private func quitAndRestore() {
         popover?.performClose(nil)
+        pulseTimer?.invalidate()
+        pulseTimer = nil
         engine.shutdownAndRestore()
         NSApp.terminate(nil)
     }
@@ -71,25 +77,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.updateStatusItemTitle()
             }
             .store(in: &cancellables)
+
+        engine.$isProbing
+            .receive(on: RunLoop.main)
+            .sink { [weak self] probing in
+                self?.updatePulseAnimation(active: probing)
+            }
+            .store(in: &cancellables)
+    }
+
+    @MainActor
+    private func updatePulseAnimation(active: Bool) {
+        if active {
+            if pulseTimer == nil {
+                pulsePhase = 0.0
+                pulseTimer = Timer.scheduledTimer(withTimeInterval: 0.065, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        self.pulsePhase = (self.pulsePhase + 0.08).truncatingRemainder(dividingBy: 1.0)
+                        self.updateStatusItemTitle()
+                    }
+                }
+            }
+        } else {
+            pulseTimer?.invalidate()
+            pulseTimer = nil
+            pulsePhase = 0.0
+            updateStatusItemTitle()
+        }
     }
 
     @MainActor
     private func updateStatusItemTitle() {
         guard let button = statusItem?.button else { return }
         guard let active = engine.activeChannel else {
-            button.image = makeStatusDotImage(color: .systemGray)
+            button.image = makeStatusDotImage(
+                color: .systemGray,
+                pulsePhase: engine.isProbing ? pulsePhase : nil
+            )
             button.title = " LinkPulse"
             return
         }
 
-        let dotColor: NSColor
-        switch active.status {
-        case .healthy: dotColor = .systemGreen
-        case .degraded: dotColor = .systemOrange
-        case .offline: dotColor = .systemRed
-        case .probing: dotColor = .systemGray
-        }
-        button.image = makeStatusDotImage(color: dotColor)
+        let dotColor = HealthColor.nsColor(score: active.score, status: active.status)
+        button.image = makeStatusDotImage(
+            color: dotColor,
+            pulsePhase: engine.isProbing ? pulsePhase : nil
+        )
 
         let lockSuffix = (engine.mode == .locked) ? " 🔒" : (engine.mode == .paused ? " ⏸" : "")
         let metricStr: String = {
@@ -114,14 +148,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.attributedTitle = NSAttributedString(string: text, attributes: [.font: font])
     }
 
-    private func makeStatusDotImage(color: NSColor) -> NSImage {
-        let size = NSSize(width: 11, height: 11)
+    private func makeStatusDotImage(color: NSColor, pulsePhase: CGFloat?) -> NSImage {
+        let size = NSSize(width: 13, height: 13)
         let img = NSImage(size: size)
         img.lockFocus()
-        color.withAlphaComponent(0.28).setFill()
-        NSBezierPath(ovalIn: NSRect(x: 0.5, y: 0.5, width: 10, height: 10)).fill()
+        let center = NSPoint(x: 6.5, y: 6.5)
+
+        if let phase = pulsePhase {
+            let minR: CGFloat = 3.2
+            let maxR: CGFloat = 6.0
+            let r = minR + (maxR - minR) * phase
+            let alpha = (1.0 - phase) * 0.78
+            color.withAlphaComponent(alpha).setStroke()
+            let ring = NSBezierPath(ovalIn: NSRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+            ring.lineWidth = 1.4
+            ring.stroke()
+        } else {
+            color.withAlphaComponent(0.24).setFill()
+            NSBezierPath(ovalIn: NSRect(x: 1.5, y: 1.5, width: 10, height: 10)).fill()
+        }
+
         color.setFill()
-        NSBezierPath(ovalIn: NSRect(x: 2.0, y: 2.0, width: 7, height: 7)).fill()
+        NSBezierPath(ovalIn: NSRect(x: 3.0, y: 3.0, width: 7, height: 7)).fill()
         img.unlockFocus()
         img.isTemplate = false
         return img

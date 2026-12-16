@@ -249,6 +249,33 @@ expect(transientHttpTimeoutScore >= 10, "0%-loss ping with transient HTTP timeou
 // 11. Test depersonalized default settings
 expect(AppSettings.default.homeWiFiSSID == "", "default homeWiFiSSID is depersonalized (empty)")
 
+// 12. Test HealthColor continuous RGB interpolation
+let c0 = HealthColor.rgb(forScore: 0)
+let c50 = HealthColor.rgb(forScore: 50)
+let c100 = HealthColor.rgb(forScore: 100)
+expect(c0.r > 0.9 && c0.g < 0.35, "HealthColor score 0 is red")
+expect(c50.r > 0.8 && c50.g > 0.5, "HealthColor score 50 is warm amber/orange")
+expect(c100.g > 0.7 && c100.b > 0.5, "HealthColor score 100 is emerald-cyan")
+
+// 13. Test adaptive backup probe multiplier
+expect(FailoverEngine.backupProbeIntervalMultiplier(activeScore: 85, activeLossPct: 0, adaptiveEnabled: true) == 4, "adaptive multiplier is 4x when healthy")
+expect(FailoverEngine.backupProbeIntervalMultiplier(activeScore: 55, activeLossPct: 2, adaptiveEnabled: true) == 2, "adaptive multiplier is 2x when degraded")
+expect(FailoverEngine.backupProbeIntervalMultiplier(activeScore: 25, activeLossPct: 0, adaptiveEnabled: true) == 1, "adaptive multiplier is 1x when poor")
+expect(FailoverEngine.backupProbeIntervalMultiplier(activeScore: 85, activeLossPct: 0, adaptiveEnabled: false) == 1, "adaptive multiplier is 1x when disabled")
+
+// 14. Test backward-compatible AppSettings decoding from legacy JSON
+let legacyJSON = """
+{"homeWiFiSSID":"MyRouter","speedtestIntervalSec":120,"compactMenuBar":true,"emergencyLossThresholdPct":25,"smartUpgradeScoreDelta":20,"antiFlapCooldownSec":45,"customNamesByKey":{},"manualHomeInterfaces":[]}
+""".data(using: .utf8)!
+let decodedLegacy = try? JSONDecoder().decode(AppSettings.self, from: legacyJSON)
+expect(decodedLegacy != nil && decodedLegacy?.pingIntervalSec == 5 && decodedLegacy?.speedtestSizeKB == 512 && decodedLegacy?.homeWiFiSSID == "MyRouter", "legacy AppSettings JSON decodes with new defaults")
+
+// 15. Test SettingsPreset application
+let eco = AppSettings.default.applyingPreset(.eco)
+let maxP = AppSettings.default.applyingPreset(.max)
+expect(eco.pingIntervalSec == 10 && eco.speedtestSizeKB == 256 && eco.adaptiveBackupProbing, "eco preset applies expected values")
+expect(maxP.pingIntervalSec == 3 && maxP.speedtestSizeKB == 1024 && !maxP.adaptiveBackupProbing, "max preset applies expected values")
+
 if failures > 0 {
     fputs("Total failures: \(failures)\n", stderr)
     exit(1)

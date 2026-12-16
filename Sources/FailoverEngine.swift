@@ -51,6 +51,8 @@ public final class FailoverEngine: ObservableObject {
     @Published public private(set) var isAuthorized: Bool = false
     @Published public private(set) var isProbing: Bool = false
     @Published public private(set) var isRunningSpeedtest: Bool = false
+    @Published public private(set) var probingInterfaces: Set<String> = []
+    @Published public private(set) var lastBackupMultiplier: Int = 1
     @Published public private(set) var events: [SwitchEvent] = []
     @Published public private(set) var lastError: String?
     @Published public var settings: AppSettings {
@@ -73,7 +75,8 @@ public final class FailoverEngine: ObservableObject {
     private var enabledServiceNames: [String] = []
     private var monitorTask: Task<Void, Never>?
     private var isCycleInFlight = false
-    private var lastSpeedtestAt: Date?
+    private var lastHealthProbeAtByIface: [String: Date] = [:]
+    private var lastSpeedtestAtByIface: [String: Date] = [:]
     private var lastSwitchAt: Date?
     private var emergencyBadStreak: Int = 0
     private var betterCandidateStreak: [String: Int] = [:]
@@ -102,7 +105,8 @@ public final class FailoverEngine: ObservableObject {
             guard let self = self else { return }
             await self.runProbeCycle(forceSpeedtest: true)
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                let intervalNs = UInt64(max(2, self.settings.pingIntervalSec)) * 1_000_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
                 if Task.isCancelled { break }
                 await self.runProbeCycle(forceSpeedtest: false)
             }
@@ -122,6 +126,18 @@ public final class FailoverEngine: ObservableObject {
 
     public func setMode(_ newMode: FailoverMode) {
         mode = newMode
+    }
+
+    public func applyPreset(_ preset: SettingsPreset) {
+        settings = settings.applyingPreset(preset)
+    }
+
+    public func resetSettingsToDefault() {
+        var fresh = AppSettings.default
+        fresh.homeWiFiSSID = settings.homeWiFiSSID
+        fresh.customNamesByKey = settings.customNamesByKey
+        fresh.manualHomeInterfaces = settings.manualHomeInterfaces
+        settings = fresh
     }
 
     public func authorizeSystemSwitching() async {
@@ -194,34 +210,50 @@ public final class FailoverEngine: ObservableObject {
             isCycleInFlight = false
             isProbing = false
             isRunningSpeedtest = false
+            probingInterfaces = []
         }
 
         let (discovered, serviceNames) = await discovery.discoverActiveInterfaces()
         self.enabledServiceNames = serviceNames
-        self.isAuthorized = switcher.isAuthorized()
 
         if !serviceNames.isEmpty {
             switcher.snapshotOriginalOrderIfNeeded(serviceNames)
         }
 
-        let shouldRunSpeedtest: Bool = {
-            if forceSpeedtest { return true }
-            guard settings.speedtestIntervalSec > 0 else { return false }
-            guard let last = lastSpeedtestAt else { return true }
-            return Date().timeIntervalSince(last) >= TimeInterval(settings.speedtestIntervalSec)
-        }()
-
-        if shouldRunSpeedtest {
-            isRunningSpeedtest = true
-            lastSpeedtestAt = Date()
-        }
-
+        let now = Date()
         let previousByIface = Dictionary(uniqueKeysWithValues: channels.map { ($0.interfaceName, $0) })
 
+        let currentActive = channels.first(where: { $0.isActive }) ?? channels.first
+        let multiplier = Self.backupProbeIntervalMultiplier(
+            activeScore: currentActive?.score ?? 50,
+            activeLossPct: currentActive?.packetLossPct ?? 0,
+            adaptiveEnabled: settings.adaptiveBackupProbing
+        )
+        self.lastBackupMultiplier = multiplier
+
+        let basePingInterval = TimeInterval(max(2, settings.pingIntervalSec))
+        let healthTargets = discovered.filter { item in
+            if forceSpeedtest || item.isPrimaryDefaultRoute { return true }
+            guard let prev = previousByIface[item.interfaceName],
+                  let lastHealth = lastHealthProbeAtByIface[item.interfaceName] else {
+                return true
+            }
+            var effectiveInterval = basePingInterval * Double(multiplier)
+            if isHomeInterface(item: item) && prev.status == .offline {
+                effectiveInterval = min(effectiveInterval, 15.0)
+            }
+            return now.timeIntervalSince(lastHealth) >= effectiveInterval
+        }
+
+        probingInterfaces = Set(healthTargets.map { $0.interfaceName })
+
+        let targetHost = settings.pingTargetHost
+        let packetCount = settings.pingPacketCount
+
         let healthResults: [String: HealthProbeResult] = await withTaskGroup(of: HealthProbeResult.self) { group in
-            for item in discovered {
+            for item in healthTargets {
                 group.addTask { [prober] in
-                    await prober.probeHealth(interface: item.interfaceName)
+                    await prober.probeHealth(interface: item.interfaceName, targetHost: targetHost, packetCount: packetCount)
                 }
             }
             var map: [String: HealthProbeResult] = [:]
@@ -231,24 +263,36 @@ public final class FailoverEngine: ObservableObject {
             return map
         }
 
-        let speedTargets = discovered.filter { item in
-            if shouldRunSpeedtest { return true }
+        for item in healthTargets {
+            lastHealthProbeAtByIface[item.interfaceName] = now
+        }
+
+        let speedTargets = healthTargets.filter { item in
+            if forceSpeedtest { return true }
             let health = healthResults[item.interfaceName]
             let hasLink = (health?.httpOK ?? false) || ((health?.ping.packetLossPct ?? 100.0) < 100.0)
             guard hasLink else { return false }
             guard let prev = previousByIface[item.interfaceName] else { return true }
             if prev.status == .offline { return true }
             if prev.speedMbps == nil && (health?.httpOK ?? false) { return true }
-            return false
+
+            guard settings.speedtestIntervalSec > 0 else { return false }
+            let lastSpeed = lastSpeedtestAtByIface[item.interfaceName] ?? prev.lastSpeedTestAt
+            guard let lastSpeed = lastSpeed else { return true }
+            let effectiveSpeedInterval: TimeInterval = item.isPrimaryDefaultRoute
+                ? TimeInterval(settings.speedtestIntervalSec)
+                : TimeInterval(settings.speedtestIntervalSec) * Double(multiplier)
+            return now.timeIntervalSince(lastSpeed) >= effectiveSpeedInterval
         }
 
         var speedResults: [String: SpeedProbeResult] = [:]
         if !speedTargets.isEmpty {
             isRunningSpeedtest = true
+            let sizeKB = settings.speedtestSizeKB
             speedResults = await withTaskGroup(of: SpeedProbeResult.self) { group in
                 for item in speedTargets {
                     group.addTask { [prober] in
-                        await prober.probeSpeed(interface: item.interfaceName)
+                        await prober.probeSpeed(interface: item.interfaceName, sizeKB: sizeKB)
                     }
                 }
                 var map: [String: SpeedProbeResult] = [:]
@@ -257,82 +301,89 @@ public final class FailoverEngine: ObservableObject {
                 }
                 return map
             }
+            for item in speedTargets {
+                lastSpeedtestAtByIface[item.interfaceName] = now
+            }
         }
 
         var updatedChannels: [NetworkChannel] = []
-        let now = Date()
 
         for item in discovered {
             let prev = previousByIface[item.interfaceName]
-            let health = healthResults[item.interfaceName]
-            let speedRes = speedResults[item.interfaceName]
-
-            let pingAvg = health?.ping.avgMs
-            let jitter = health?.ping.jitterMs
-            let loss = health?.ping.packetLossPct ?? 100.0
-            let httpOK = health?.httpOK ?? false
-            let ttfb = health?.ttfbMs
-
-            var speedMbps = speedRes?.speedMbps ?? prev?.speedMbps
-            let lastSpeedAt = (speedRes?.speedMbps != nil) ? now : prev?.lastSpeedTestAt
-            if !httpOK && loss >= 99.9 {
-                speedMbps = nil
-            }
-
-            let score = InterfaceProber.computeHealthScore(
-                avgPingMs: pingAvg,
-                jitterMs: jitter,
-                packetLossPct: loss,
-                httpOK: httpOK,
-                speedMbps: speedMbps
-            )
-            let status = InterfaceProber.classifyStatus(score: score, httpOK: httpOK, packetLossPct: loss, avgPingMs: pingAvg)
-
-            let sample = ProbeSample(
-                timestamp: now,
-                avgPingMs: pingAvg,
-                jitterMs: jitter,
-                packetLossPct: loss,
-                httpOK: httpOK,
-                ttfbMs: ttfb,
-                speedMbps: speedMbps,
-                score: score
-            )
-
-            var history = prev?.history ?? []
-            history.append(sample)
-            if history.count > 24 {
-                history.removeFirst(history.count - 24)
-            }
-
             let key = storageKeyFor(interfaceName: item.interfaceName, serviceName: item.serviceName, ssid: item.ssid)
             let customName = settings.customNamesByKey[key]
             let isHome = isHomeInterface(item: item)
 
-            updatedChannels.append(
-                NetworkChannel(
-                    interfaceName: item.interfaceName,
-                    serviceName: item.serviceName,
-                    ipAddress: item.ipAddress,
-                    gateway: item.gateway,
-                    ssid: item.ssid,
-                    kind: item.kind,
-                    customName: customName,
-                    isActive: item.isPrimaryDefaultRoute,
-                    isHomeWiFi: isHome,
-                    status: status,
-                    score: score,
+            if let health = healthResults[item.interfaceName] {
+                let speedRes = speedResults[item.interfaceName]
+                let pingAvg = health.ping.avgMs
+                let jitter = health.ping.jitterMs
+                let loss = health.ping.packetLossPct
+                let httpOK = health.httpOK
+                let ttfb = health.ttfbMs
+
+                var speedMbps = speedRes?.speedMbps ?? prev?.speedMbps
+                let lastSpeedAt = (speedRes?.speedMbps != nil) ? now : prev?.lastSpeedTestAt
+                if !httpOK && loss >= 99.9 {
+                    speedMbps = nil
+                }
+
+                let score = InterfaceProber.computeHealthScore(
+                    avgPingMs: pingAvg,
+                    jitterMs: jitter,
+                    packetLossPct: loss,
+                    httpOK: httpOK,
+                    speedMbps: speedMbps
+                )
+                let status = InterfaceProber.classifyStatus(score: score, httpOK: httpOK, packetLossPct: loss, avgPingMs: pingAvg)
+
+                let sample = ProbeSample(
+                    timestamp: now,
                     avgPingMs: pingAvg,
                     jitterMs: jitter,
                     packetLossPct: loss,
                     httpOK: httpOK,
                     ttfbMs: ttfb,
                     speedMbps: speedMbps,
-                    lastSpeedTestAt: lastSpeedAt,
-                    lastProbeAt: now,
-                    history: history
+                    score: score
                 )
-            )
+
+                var history = prev?.history ?? []
+                history.append(sample)
+                if history.count > 24 {
+                    history.removeFirst(history.count - 24)
+                }
+
+                updatedChannels.append(
+                    NetworkChannel(
+                        interfaceName: item.interfaceName,
+                        serviceName: item.serviceName,
+                        ipAddress: item.ipAddress,
+                        gateway: item.gateway,
+                        ssid: item.ssid,
+                        kind: item.kind,
+                        customName: customName,
+                        isActive: item.isPrimaryDefaultRoute,
+                        isHomeWiFi: isHome,
+                        status: status,
+                        score: score,
+                        avgPingMs: pingAvg,
+                        jitterMs: jitter,
+                        packetLossPct: loss,
+                        httpOK: httpOK,
+                        ttfbMs: ttfb,
+                        speedMbps: speedMbps,
+                        lastSpeedTestAt: lastSpeedAt,
+                        lastProbeAt: now,
+                        history: history
+                    )
+                )
+            } else if var carried = prev {
+                carried.isActive = item.isPrimaryDefaultRoute
+                carried.isHomeWiFi = isHome
+                carried.customName = customName
+                updatedChannels.append(carried)
+            }
         }
 
         // Ensure active channel stays first or clearly marked
@@ -452,6 +503,17 @@ public final class FailoverEngine: ObservableObject {
     }
 
     // MARK: - Pure Failover Decision Engine (Unit-Testable)
+
+    nonisolated public static func backupProbeIntervalMultiplier(
+        activeScore: Int,
+        activeLossPct: Double,
+        adaptiveEnabled: Bool
+    ) -> Int {
+        guard adaptiveEnabled else { return 1 }
+        if activeScore >= 70 && activeLossPct < 5.0 { return 4 }
+        if activeScore >= 40 && activeLossPct < 10.0 { return 2 }
+        return 1
+    }
 
     nonisolated public static func evaluateFailoverDecision(_ input: FailoverDecisionInput) -> FailoverDecisionOutput {
         guard input.mode == .auto else {

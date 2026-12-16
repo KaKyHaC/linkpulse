@@ -23,17 +23,25 @@ public struct SpeedProbeResult: Equatable {
     public let bytesDownloaded: Double
 }
 
-public final class InterfaceProber {
+public actor InterfaceProber {
     private var cachedCloudflareSpeedIP: [String: (ip: String, expiresAt: Date)] = [:]
     private let fallbackCloudflareIP = "162.159.140.220"
 
     public init() {}
 
-    public func probeHealth(interface: String) async -> HealthProbeResult {
+    public func probeHealth(
+        interface: String,
+        targetHost: String = "1.1.1.1",
+        packetCount: Int = 4
+    ) async -> HealthProbeResult {
+        let safeHost = Self.sanitizedPingHost(targetHost)
+        let safeCount = max(2, min(10, packetCount))
+        let pingTimeout = Double(safeCount) * 0.6 + 3.5
+
         async let pingTask = ShellRunner.run(
             executable: "/sbin/ping",
-            arguments: ["-b", interface, "-c", "4", "-i", "0.25", "-W", "1200", "1.1.1.1"],
-            timeout: 6.5
+            arguments: ["-b", interface, "-c", "\(safeCount)", "-i", "0.25", "-W", "1200", safeHost],
+            timeout: pingTimeout
         )
         async let curlTask = ShellRunner.run(
             executable: "/usr/bin/curl",
@@ -61,8 +69,11 @@ public final class InterfaceProber {
         )
     }
 
-    public func probeSpeed(interface: String) async -> SpeedProbeResult {
+    public func probeSpeed(interface: String, sizeKB: Int = 512) async -> SpeedProbeResult {
         let resolvedIP = await resolveSpeedHostViaDoH(interface: interface)
+        let safeKB = max(64, min(4096, sizeKB))
+        let bytes = safeKB * 1024
+        let curlMaxTime = safeKB >= 1024 ? 12 : 8
 
         let res = await ShellRunner.run(
             executable: "/usr/bin/curl",
@@ -71,12 +82,12 @@ public final class InterfaceProber {
                 "-4",
                 "-s",
                 "-o", "/dev/null",
-                "--max-time", "8",
+                "--max-time", "\(curlMaxTime)",
                 "--resolve", "speed.cloudflare.com:443:\(resolvedIP)",
                 "-w", "%{http_code} %{size_download} %{speed_download} %{time_total}",
-                "https://speed.cloudflare.com/__down?bytes=524288"
+                "https://speed.cloudflare.com/__down?bytes=\(bytes)"
             ],
-            timeout: 9.5
+            timeout: Double(curlMaxTime) + 1.5
         )
 
         // Note: curl exit code 28 (timeout) may still have valid partial bytes & speed_download in stdout
@@ -86,6 +97,14 @@ public final class InterfaceProber {
             speedMbps: parsed.speedMbps,
             bytesDownloaded: parsed.bytes
         )
+    }
+
+    nonisolated private static func sanitizedPingHost(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64 else { return "1.1.1.1" }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+        guard trimmed.rangeOfCharacter(from: allowed.inverted) == nil else { return "1.1.1.1" }
+        return trimmed
     }
 
     private func resolveSpeedHostViaDoH(interface: String) async -> String {
@@ -123,7 +142,7 @@ public final class InterfaceProber {
 
     // MARK: - Pure Parsers & Scoring (Unit-Testable)
 
-    public static func parsePingOutput(_ output: String) -> PingStats {
+    nonisolated public static func parsePingOutput(_ output: String) -> PingStats {
         var transmitted = 0
         var received = 0
         var lossPct = 100.0
@@ -178,7 +197,7 @@ public final class InterfaceProber {
         )
     }
 
-    public static func parseCurlTrace(_ output: String) -> (httpOK: Bool, ttfbMs: Double?) {
+    nonisolated public static func parseCurlTrace(_ output: String) -> (httpOK: Bool, ttfbMs: Double?) {
         let parts = output.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: { $0.isWhitespace })
             .map(String.init)
@@ -191,7 +210,7 @@ public final class InterfaceProber {
         return (ok, ok ? ttfbSec * 1000.0 : nil)
     }
 
-    public static func parseCurlSpeed(_ output: String) -> (httpOK: Bool, bytes: Double, speedMbps: Double?) {
+    nonisolated public static func parseCurlSpeed(_ output: String) -> (httpOK: Bool, bytes: Double, speedMbps: Double?) {
         let parts = output.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: { $0.isWhitespace })
             .map(String.init)
@@ -206,7 +225,7 @@ public final class InterfaceProber {
         return (ok, bytes, mbps)
     }
 
-    public static func computeHealthScore(
+    nonisolated public static func computeHealthScore(
         avgPingMs: Double?,
         jitterMs: Double?,
         packetLossPct: Double,
@@ -252,7 +271,7 @@ public final class InterfaceProber {
         return Int(max(0, min(100, raw.rounded())))
     }
 
-    public static func classifyStatus(score: Int, httpOK: Bool, packetLossPct: Double, avgPingMs: Double? = 0) -> ChannelStatus {
+    nonisolated public static func classifyStatus(score: Int, httpOK: Bool, packetLossPct: Double, avgPingMs: Double? = 0) -> ChannelStatus {
         if (!httpOK && packetLossPct >= 99.9) || (!httpOK && avgPingMs == nil) || score == 0 {
             return .offline
         }

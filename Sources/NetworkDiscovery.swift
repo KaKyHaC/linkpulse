@@ -26,6 +26,7 @@ public final class NetworkDiscovery {
     private var dynamicStore: SCDynamicStore?
     private var runLoopSource: CFRunLoopSource?
     private var onChangeHandler: (() -> Void)?
+    private var debounceWorkItem: DispatchWorkItem?
 
     public init() {}
 
@@ -49,7 +50,12 @@ public final class NetworkDiscovery {
             guard let info = info else { return }
             let instance = Unmanaged<NetworkDiscovery>.fromOpaque(info).takeUnretainedValue()
             DispatchQueue.main.async {
-                instance.onChangeHandler?()
+                instance.debounceWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak instance] in
+                    instance?.onChangeHandler?()
+                }
+                instance.debounceWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
             }
         }
 
@@ -73,6 +79,8 @@ public final class NetworkDiscovery {
     }
 
     public func stopWatching() {
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             runLoopSource = nil
@@ -119,7 +127,7 @@ public final class NetworkDiscovery {
                 serviceName: svcName,
                 hardwarePort: hwPort
             )
-            let ssid: String? = (kind == .wifi) ? Self.currentWiFiSSID(interface: iface) : nil
+            let ssid: String? = (kind == .wifi) ? await Self.currentWiFiSSID(interface: iface) : nil
             let isDefault = (routing.defaultInterface == iface)
 
             discovered.append(
@@ -139,12 +147,12 @@ public final class NetworkDiscovery {
         return (discovered, enabledServiceNames)
     }
 
-    public static func currentWiFiSSID(interface: String) -> String? {
+    public static func currentWiFiSSID(interface: String) async -> String? {
         if let cwSSID = CWWiFiClient.shared().interface(withName: interface)?.ssid(),
            !cwSSID.isEmpty {
             return cwSSID
         }
-        let airportRes = ShellRunner.runSync(
+        let airportRes = await ShellRunner.run(
             executable: "/usr/sbin/networksetup",
             arguments: ["-getairportnetwork", interface],
             timeout: 3.0

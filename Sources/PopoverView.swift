@@ -7,9 +7,43 @@ private enum PopoverTab {
 }
 
 private enum ChartMetric: String, CaseIterable, Identifiable {
+    case score = "Балл"
     case ping = "Пинг"
     case speed = "Скорость"
     var id: String { rawValue }
+}
+
+private struct PulsingStatusDot: View {
+    let color: Color
+    let isProbing: Bool
+    let size: CGFloat
+
+    @State private var animateRing = false
+
+    var body: some View {
+        ZStack {
+            if isProbing {
+                Circle()
+                    .stroke(color.opacity(animateRing ? 0.0 : 0.75), lineWidth: 1.5)
+                    .frame(width: size, height: size)
+                    .scaleEffect(animateRing ? 2.15 : 1.0)
+                    .animation(
+                        .easeOut(duration: 1.05).repeatForever(autoreverses: false),
+                        value: animateRing
+                    )
+            }
+            Circle()
+                .fill(color)
+                .frame(width: size, height: size)
+        }
+        .frame(width: size * 2.2, height: size * 2.2)
+        .onAppear {
+            animateRing = isProbing
+        }
+        .onChange(of: isProbing) { probing in
+            animateRing = probing
+        }
+    }
 }
 
 public struct PopoverView: View {
@@ -17,9 +51,15 @@ public struct PopoverView: View {
     public let onQuitAndRestore: () -> Void
 
     @State private var tab: PopoverTab = .dashboard
-    @State private var chartMetric: ChartMetric = .ping
+    @State private var chartMetric: ChartMetric = .score
     @State private var renamingInterface: String?
     @State private var renameDraft: String = ""
+
+    private static let timeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
 
     public init(engine: FailoverEngine, onQuitAndRestore: @escaping () -> Void) {
         self.engine = engine
@@ -37,7 +77,7 @@ public struct PopoverView: View {
                 SettingsView(engine: engine, onBack: { tab = .dashboard })
             }
         }
-        .frame(width: 396, height: 590)
+        .frame(width: 404, height: 610)
     }
 
     private var backupChannels: [NetworkChannel] {
@@ -92,27 +132,41 @@ public struct PopoverView: View {
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(statusColor(engine.activeChannel?.status ?? .probing))
-                    .frame(width: 9, height: 9)
+            HStack(spacing: 4) {
+                let activeScore = engine.activeChannel?.score ?? 0
+                let activeStatus = engine.activeChannel?.status ?? .probing
+                PulsingStatusDot(
+                    color: HealthColor.swiftUIColor(score: activeScore, status: activeStatus),
+                    isProbing: engine.isProbing,
+                    size: 8
+                )
                 Text("LinkPulse")
                     .font(.system(size: 14, weight: .bold))
             }
 
             Spacer()
 
-            Picker("", selection: Binding(
-                get: { engine.mode },
-                set: { engine.setMode($0) }
-            )) {
-                ForEach(FailoverMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
+            // Icon-only mode selector with tooltips
+            HStack(spacing: 2) {
+                modeIconButton(
+                    targetMode: .auto,
+                    icon: "arrow.triangle.2.circlepath",
+                    tooltip: "Auto — автоматическое переключение на лучший канал"
+                )
+                modeIconButton(
+                    targetMode: .locked,
+                    icon: "lock.fill",
+                    tooltip: "Lock — зафиксировать текущий канал (удобно для звонков)"
+                )
+                modeIconButton(
+                    targetMode: .paused,
+                    icon: "pause.fill",
+                    tooltip: "Pause — остановить автопереключение, только мониторинг"
+                )
             }
-            .pickerStyle(.segmented)
-            .frame(width: 156)
-            .labelsHidden()
+            .padding(2)
+            .background(Color.primary.opacity(0.08))
+            .cornerRadius(7)
 
             Button(action: { engine.runSpeedtestNow() }) {
                 Image(systemName: "bolt.fill")
@@ -121,7 +175,7 @@ public struct PopoverView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help("Замерить скорость сейчас")
+            .help("Замерить скорость всех каналов сейчас")
 
             Button(action: { tab = .guide }) {
                 Image(systemName: "questionmark.circle")
@@ -139,6 +193,20 @@ public struct PopoverView: View {
             .controlSize(.small)
             .help("Настройки")
         }
+    }
+
+    private func modeIconButton(targetMode: FailoverMode, icon: String, tooltip: String) -> some View {
+        let isSelected = (engine.mode == targetMode)
+        return Button(action: { engine.setMode(targetMode) }) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: isSelected ? .bold : .medium))
+                .foregroundColor(isSelected ? .white : .secondary)
+                .frame(width: 28, height: 22)
+                .background(isSelected ? Color.accentColor : Color.clear)
+                .cornerRadius(5)
+        }
+        .buttonStyle(.plain)
+        .help(tooltip)
     }
 
     // MARK: - Auth Banner
@@ -173,14 +241,26 @@ public struct PopoverView: View {
     // MARK: - Hero Active Card
 
     private func heroCard(_ ch: NetworkChannel) -> some View {
-        let color = statusColor(ch.status)
-        let chartSeries: [Double] = {
+        let color = HealthColor.swiftUIColor(score: ch.score, status: ch.status)
+        let chartPoints: [ChartPoint] = ch.history.compactMap { sample in
             switch chartMetric {
-            case .ping: return ch.history.compactMap { $0.avgPingMs }
-            case .speed: return ch.history.compactMap { $0.speedMbps }
+            case .score:
+                return ChartPoint(timestamp: sample.timestamp, value: Double(sample.score))
+            case .ping:
+                guard let v = sample.avgPingMs else { return nil }
+                return ChartPoint(timestamp: sample.timestamp, value: v)
+            case .speed:
+                guard let v = sample.speedMbps else { return nil }
+                return ChartPoint(timestamp: sample.timestamp, value: v)
+            }
+        }
+        let chartUnit: String = {
+            switch chartMetric {
+            case .score: return ""
+            case .ping: return "мс"
+            case .speed: return "Мбит/с"
             }
         }()
-        let chartUnit = (chartMetric == .ping) ? "мс" : "Мбит/с"
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
@@ -255,32 +335,32 @@ public struct PopoverView: View {
                 renameBar(interfaceName: ch.interfaceName)
             }
 
-            // Health Score bar
+            // Continuous gradient Health Score bar
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(0.08))
                     Capsule()
-                        .fill(color)
+                        .fill(HealthColor.barGradient(score: ch.score, status: ch.status))
                         .frame(width: max(4, geo.size.width * CGFloat(ch.score) / 100.0))
                 }
             }
-            .frame(height: 4)
+            .frame(height: 4.5)
 
             HStack(spacing: 8) {
                 metricBox(
                     title: "Скорость",
                     value: formatSpeed(ch.speedMbps),
-                    icon: "arrow.down"
+                    icon: "speedometer"
                 )
                 metricBox(
                     title: "Пинг",
                     value: ch.avgPingMs.map { "\(Int($0.rounded())) мс" } ?? "—",
-                    icon: "speedometer"
+                    icon: "timer"
                 )
                 metricBox(
                     title: "Потери",
                     value: "\(Int(ch.packetLossPct.rounded()))%",
-                    icon: "waveform.path.ecg"
+                    icon: "exclamationmark.triangle"
                 )
             }
 
@@ -295,11 +375,17 @@ public struct PopoverView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 132)
+                .frame(width: 188)
                 .labelsHidden()
             }
 
-            SparklineView(values: chartSeries, accentColor: color, unitSuffix: chartUnit)
+            SparklineView(
+                points: chartPoints,
+                isLowerBetter: chartMetric == .ping,
+                unitSuffix: chartUnit,
+                fallbackColor: color,
+                fixedBounds: chartMetric == .score ? (0.0, 100.0) : nil
+            )
         }
         .padding(12)
         .background(Color.primary.opacity(0.06))
@@ -339,9 +425,21 @@ public struct PopoverView: View {
                 Text("Резервные каналы (\(backupChannels.count))")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.secondary)
+
+                if engine.lastBackupMultiplier > 1 && !backupChannels.isEmpty {
+                    Text("×\(engine.lastBackupMultiplier) эконом")
+                        .font(.system(size: 9, weight: .medium))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.08))
+                        .foregroundColor(.secondary)
+                        .cornerRadius(4)
+                        .help("Резервы проверяются реже, так как основной канал стабилен")
+                }
+
                 Spacer()
                 if engine.isProbing {
-                    Text(engine.isRunningSpeedtest ? "Тест скорости..." : "Мониторинг")
+                    Text(engine.isRunningSpeedtest ? "Тест скорости..." : "Проверка...")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                 }
@@ -358,13 +456,12 @@ public struct PopoverView: View {
     }
 
     private func backupChannelRow(_ ch: NetworkChannel) -> some View {
-        let color = statusColor(ch.status)
+        let color = HealthColor.swiftUIColor(score: ch.score, status: ch.status)
+        let probingThis = engine.probingInterfaces.contains(ch.interfaceName)
 
         return VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(color)
-                    .frame(width: 8, height: 8)
+            HStack(spacing: 7) {
+                PulsingStatusDot(color: color, isProbing: probingThis, size: 7)
 
                 Image(systemName: ch.kind.systemImage)
                     .font(.system(size: 13))
@@ -491,7 +588,7 @@ public struct PopoverView: View {
 
             ForEach(engine.events.prefix(4)) { ev in
                 HStack(spacing: 6) {
-                    Text(timeString(ev.timestamp))
+                    Text(Self.timeFormatter.string(from: ev.timestamp))
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary)
                     Text("\(ev.fromName) → \(ev.toName)")
@@ -550,26 +647,11 @@ public struct PopoverView: View {
 
     // MARK: - Helpers
 
-    private func statusColor(_ status: ChannelStatus) -> Color {
-        switch status {
-        case .healthy: return .green
-        case .degraded: return .orange
-        case .offline: return .red
-        case .probing: return .gray
-        }
-    }
-
     private func formatSpeed(_ speedMbps: Double?) -> String {
         guard let speed = speedMbps else { return "—" }
         if speed < 1.0 {
             return String(format: "%.2f Мбит/с", speed)
         }
         return String(format: "%.1f Мбит/с", speed)
-    }
-
-    private func timeString(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter.string(from: date)
     }
 }

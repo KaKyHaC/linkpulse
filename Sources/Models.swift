@@ -188,9 +188,34 @@ public struct SwitchEvent: Identifiable, Codable, Equatable {
     }
 }
 
+public struct ChartPoint: Identifiable, Equatable {
+    public let id: UUID
+    public let timestamp: Date
+    public let value: Double
+
+    public init(id: UUID = UUID(), timestamp: Date, value: Double) {
+        self.id = id
+        self.timestamp = timestamp
+        self.value = value
+    }
+}
+
+public enum SettingsPreset: String, CaseIterable, Identifiable {
+    case eco = "Эконом"
+    case balanced = "Баланс"
+    case max = "Максимум"
+
+    public var id: String { rawValue }
+}
+
 public struct AppSettings: Codable, Equatable {
     public var homeWiFiSSID: String
     public var speedtestIntervalSec: Int
+    public var speedtestSizeKB: Int
+    public var pingIntervalSec: Int
+    public var pingPacketCount: Int
+    public var pingTargetHost: String
+    public var adaptiveBackupProbing: Bool
     public var compactMenuBar: Bool
     public var emergencyLossThresholdPct: Double
     public var smartUpgradeScoreDelta: Int
@@ -201,6 +226,11 @@ public struct AppSettings: Codable, Equatable {
     public static let `default` = AppSettings(
         homeWiFiSSID: "",
         speedtestIntervalSec: 120,
+        speedtestSizeKB: 512,
+        pingIntervalSec: 5,
+        pingPacketCount: 4,
+        pingTargetHost: "1.1.1.1",
+        adaptiveBackupProbing: true,
         compactMenuBar: false,
         emergencyLossThresholdPct: 20.0,
         smartUpgradeScoreDelta: 20,
@@ -208,6 +238,79 @@ public struct AppSettings: Codable, Equatable {
         customNamesByKey: [:],
         manualHomeInterfaces: []
     )
+
+    public init(
+        homeWiFiSSID: String,
+        speedtestIntervalSec: Int,
+        speedtestSizeKB: Int = 512,
+        pingIntervalSec: Int = 5,
+        pingPacketCount: Int = 4,
+        pingTargetHost: String = "1.1.1.1",
+        adaptiveBackupProbing: Bool = true,
+        compactMenuBar: Bool,
+        emergencyLossThresholdPct: Double,
+        smartUpgradeScoreDelta: Int,
+        antiFlapCooldownSec: TimeInterval,
+        customNamesByKey: [String: String],
+        manualHomeInterfaces: [String]
+    ) {
+        self.homeWiFiSSID = homeWiFiSSID
+        self.speedtestIntervalSec = speedtestIntervalSec
+        self.speedtestSizeKB = speedtestSizeKB
+        self.pingIntervalSec = pingIntervalSec
+        self.pingPacketCount = pingPacketCount
+        self.pingTargetHost = pingTargetHost
+        self.adaptiveBackupProbing = adaptiveBackupProbing
+        self.compactMenuBar = compactMenuBar
+        self.emergencyLossThresholdPct = emergencyLossThresholdPct
+        self.smartUpgradeScoreDelta = smartUpgradeScoreDelta
+        self.antiFlapCooldownSec = antiFlapCooldownSec
+        self.customNamesByKey = customNamesByKey
+        self.manualHomeInterfaces = manualHomeInterfaces
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings.default
+        self.homeWiFiSSID = try c.decodeIfPresent(String.self, forKey: .homeWiFiSSID) ?? d.homeWiFiSSID
+        self.speedtestIntervalSec = try c.decodeIfPresent(Int.self, forKey: .speedtestIntervalSec) ?? d.speedtestIntervalSec
+        self.speedtestSizeKB = try c.decodeIfPresent(Int.self, forKey: .speedtestSizeKB) ?? d.speedtestSizeKB
+        self.pingIntervalSec = try c.decodeIfPresent(Int.self, forKey: .pingIntervalSec) ?? d.pingIntervalSec
+        self.pingPacketCount = try c.decodeIfPresent(Int.self, forKey: .pingPacketCount) ?? d.pingPacketCount
+        self.pingTargetHost = try c.decodeIfPresent(String.self, forKey: .pingTargetHost) ?? d.pingTargetHost
+        self.adaptiveBackupProbing = try c.decodeIfPresent(Bool.self, forKey: .adaptiveBackupProbing) ?? d.adaptiveBackupProbing
+        self.compactMenuBar = try c.decodeIfPresent(Bool.self, forKey: .compactMenuBar) ?? d.compactMenuBar
+        self.emergencyLossThresholdPct = try c.decodeIfPresent(Double.self, forKey: .emergencyLossThresholdPct) ?? d.emergencyLossThresholdPct
+        self.smartUpgradeScoreDelta = try c.decodeIfPresent(Int.self, forKey: .smartUpgradeScoreDelta) ?? d.smartUpgradeScoreDelta
+        self.antiFlapCooldownSec = try c.decodeIfPresent(TimeInterval.self, forKey: .antiFlapCooldownSec) ?? d.antiFlapCooldownSec
+        self.customNamesByKey = try c.decodeIfPresent([String: String].self, forKey: .customNamesByKey) ?? d.customNamesByKey
+        self.manualHomeInterfaces = try c.decodeIfPresent([String].self, forKey: .manualHomeInterfaces) ?? d.manualHomeInterfaces
+    }
+
+    public func applyingPreset(_ preset: SettingsPreset) -> AppSettings {
+        var copy = self
+        switch preset {
+        case .eco:
+            copy.pingIntervalSec = 10
+            copy.adaptiveBackupProbing = true
+            copy.speedtestIntervalSec = 300
+            copy.speedtestSizeKB = 256
+            copy.pingPacketCount = 2
+        case .balanced:
+            copy.pingIntervalSec = 5
+            copy.adaptiveBackupProbing = true
+            copy.speedtestIntervalSec = 120
+            copy.speedtestSizeKB = 512
+            copy.pingPacketCount = 4
+        case .max:
+            copy.pingIntervalSec = 3
+            copy.adaptiveBackupProbing = false
+            copy.speedtestIntervalSec = 60
+            copy.speedtestSizeKB = 1024
+            copy.pingPacketCount = 6
+        }
+        return copy
+    }
 }
 
 public final class SettingsStore {

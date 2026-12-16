@@ -1,46 +1,160 @@
 import SwiftUI
+import AppKit
+
+private final class HoverTrackingNSView: NSView {
+    var onHoverX: ((CGFloat?) -> Void)?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        let options: NSTrackingArea.Options = [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect]
+        let area = NSTrackingArea(rect: bounds, options: options, owner: self, userInfo: nil)
+        addTrackingArea(area)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let loc = convert(event.locationInWindow, from: nil)
+        if bounds.contains(loc) {
+            onHoverX?(loc.x)
+        } else {
+            onHoverX?(nil)
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverX?(nil)
+    }
+}
+
+private struct HoverTrackingOverlay: NSViewRepresentable {
+    let onHoverX: (CGFloat?) -> Void
+
+    func makeNSView(context: Context) -> HoverTrackingNSView {
+        let v = HoverTrackingNSView()
+        v.onHoverX = onHoverX
+        return v
+    }
+
+    func updateNSView(_ nsView: HoverTrackingNSView, context: Context) {
+        nsView.onHoverX = onHoverX
+    }
+}
 
 public struct SparklineView: View {
-    public let values: [Double]
-    public let accentColor: Color
+    public let points: [ChartPoint]
+    public let isLowerBetter: Bool
     public let unitSuffix: String
+    public let fallbackColor: Color
+    public let fixedBounds: (min: Double, max: Double)?
 
-    public init(values: [Double], accentColor: Color, unitSuffix: String = "мс") {
-        self.values = values
-        self.accentColor = accentColor
+    @State private var hoverX: CGFloat?
+
+    private static let timeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
+
+    public init(
+        points: [ChartPoint],
+        isLowerBetter: Bool,
+        unitSuffix: String = "мс",
+        fallbackColor: Color = .green,
+        fixedBounds: (min: Double, max: Double)? = nil
+    ) {
+        self.points = points
+        self.isLowerBetter = isLowerBetter
         self.unitSuffix = unitSuffix
+        self.fallbackColor = fallbackColor
+        self.fixedBounds = fixedBounds
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let values = points.map { $0.value }
+        let minVal = values.min() ?? 0
+        let maxVal = values.max() ?? 1
+        let avgVal = values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
+
+        VStack(alignment: .leading, spacing: 5) {
             GeometryReader { geo in
-                let pts = normalizedPoints(in: geo.size)
-                if pts.count >= 2 {
-                    ZStack {
-                        fillPath(points: pts, size: geo.size)
-                            .fill(
-                                LinearGradient(
-                                    gradient: Gradient(colors: [
-                                        accentColor.opacity(0.28),
-                                        accentColor.opacity(0.02)
-                                    ]),
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
+                let scaleWidth: CGFloat = 34
+                let plotWidth = max(10, geo.size.width - scaleWidth - 4)
+                let plotSize = CGSize(width: plotWidth, height: geo.size.height)
+                let minBound = fixedBounds?.min ?? minVal
+                let maxBound = fixedBounds?.max ?? max(maxVal, minVal + 1.0)
+                let midBound = (minBound + maxBound) / 2.0
+                let coords = normalizedPoints(in: plotSize, minV: minBound, maxV: maxBound)
 
-                        linePath(points: pts)
+                if coords.count >= 2 {
+                    HStack(spacing: 4) {
+                        ZStack(alignment: .topLeading) {
+                            // 1. Dashed horizontal gridlines (top / mid / bottom)
+                            gridLines(in: plotSize)
+
+                            // 2. Dashed average reference line
+                            let avgY = yPosition(for: avgVal, height: plotSize.height, minV: minBound, maxV: maxBound)
+                            Path { p in
+                                p.move(to: CGPoint(x: 0, y: avgY))
+                                p.addLine(to: CGPoint(x: plotSize.width, y: avgY))
+                            }
                             .stroke(
-                                accentColor,
-                                style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+                                Color.secondary.opacity(0.45),
+                                style: StrokeStyle(lineWidth: 1, dash: [3, 3])
                             )
 
-                        if let last = pts.last {
-                            Circle()
-                                .fill(accentColor)
-                                .frame(width: 6, height: 6)
-                                .position(last)
+                            // 3. Soft multi-color gradient area fill
+                            fillPath(points: coords, size: plotSize)
+                                .fill(areaGradient)
+
+                            // 4. Multi-color gradient curve
+                            linePath(points: coords)
+                                .stroke(
+                                    curveGradient,
+                                    style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+                                )
+
+                            // 5. Latest point dot or hover crosshair
+                            if let hx = hoverX,
+                               let hovered = nearestPoint(forX: hx, coords: coords) {
+                                Path { p in
+                                    p.move(to: CGPoint(x: hovered.coord.x, y: 0))
+                                    p.addLine(to: CGPoint(x: hovered.coord.x, y: plotSize.height))
+                                }
+                                .stroke(Color.primary.opacity(0.35), lineWidth: 1)
+
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: 7, height: 7)
+                                    .overlay(Circle().stroke(fallbackColor, lineWidth: 2))
+                                    .position(hovered.coord)
+
+                                hoverBadge(for: hovered.sample, atX: hovered.coord.x, maxWidth: plotSize.width)
+                            } else if let last = coords.last {
+                                Circle()
+                                    .fill(fallbackColor)
+                                    .frame(width: 6, height: 6)
+                                    .position(last)
+                            }
+
+                            HoverTrackingOverlay { x in
+                                hoverX = x
+                            }
                         }
+                        .frame(width: plotSize.width, height: plotSize.height)
+
+                        // Right-aligned Y-axis scale labels
+                        VStack(alignment: .trailing) {
+                            Text(formatScale(maxBound))
+                            Spacer()
+                            Text(formatScale(midBound))
+                            Spacer()
+                            Text(formatScale(minBound))
+                        }
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .foregroundColor(.secondary.opacity(0.85))
+                        .frame(width: scaleWidth, height: plotSize.height)
                     }
                 } else {
                     HStack {
@@ -53,38 +167,92 @@ public struct SparklineView: View {
                     .frame(maxHeight: .infinity)
                 }
             }
-            .frame(height: 44)
+            .frame(height: 80)
 
-            if let minVal = values.min(), let maxVal = values.max(), values.count >= 2 {
+            if points.count >= 2 {
                 HStack {
-                    Text("Мин: \(formatVal(minVal)) \(unitSuffix)")
+                    Text("Мин: \(formatWithUnit(minVal))")
                     Spacer()
-                    Text("Макс: \(formatVal(maxVal)) \(unitSuffix)")
+                    Text("Сред: \(formatWithUnit(avgVal))")
+                    Spacer()
+                    Text("Макс: \(formatWithUnit(maxVal))")
                 }
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundColor(.secondary)
             }
         }
     }
 
-    private func formatVal(_ val: Double) -> String {
-        if unitSuffix == "Мбит/с" {
-            return val < 1.0 ? String(format: "%.2f", val) : String(format: "%.1f", val)
-        }
-        return "\(Int(val.rounded()))"
+    private var curveGradient: LinearGradient {
+        let lowColor = Color(red: 0.13, green: 0.80, blue: 0.45)
+        let midColor = Color(red: 0.95, green: 0.68, blue: 0.10)
+        let highColor = Color(red: 0.94, green: 0.30, blue: 0.28)
+        let colors = isLowerBetter ? [highColor, midColor, lowColor] : [lowColor, midColor, highColor]
+        return LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
     }
 
-    private func normalizedPoints(in size: CGSize) -> [CGPoint] {
-        guard values.count >= 2, size.width > 0, size.height > 0 else { return [] }
-        let minV = values.min() ?? 0
-        let maxV = values.max() ?? 1
-        let span = max(maxV - minV, 1.0)
-        let padY: CGFloat = 4
+    private var areaGradient: LinearGradient {
+        let lowColor = Color(red: 0.13, green: 0.80, blue: 0.45).opacity(0.18)
+        let midColor = Color(red: 0.95, green: 0.68, blue: 0.10).opacity(0.12)
+        let highColor = Color(red: 0.94, green: 0.30, blue: 0.28).opacity(0.22)
+        let colors = isLowerBetter ? [highColor, midColor, lowColor.opacity(0.03)] : [lowColor, midColor, highColor.opacity(0.03)]
+        return LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
+    }
 
-        return values.enumerated().map { idx, val in
-            let x = size.width * CGFloat(idx) / CGFloat(max(values.count - 1, 1))
-            let normY = (val - minV) / span
-            let y = (size.height - padY) - CGFloat(normY) * (size.height - padY * 2)
+    private func gridLines(in size: CGSize) -> some View {
+        Path { p in
+            for frac in [0.05, 0.5, 0.95] {
+                let y = size.height * CGFloat(frac)
+                p.move(to: CGPoint(x: 0, y: y))
+                p.addLine(to: CGPoint(x: size.width, y: y))
+            }
+        }
+        .stroke(Color.primary.opacity(0.10), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
+    }
+
+    private func hoverBadge(for sample: ChartPoint, atX x: CGFloat, maxWidth: CGFloat) -> some View {
+        let valText = fixedBounds != nil ? "\(formatVal(sample.value))/100" : formatWithUnit(sample.value)
+        let text = "\(valText) • \(Self.timeFormatter.string(from: sample.timestamp))"
+        let clampedX = min(max(58, x), max(58, maxWidth - 58))
+        return Text(text)
+            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Color(NSColor.windowBackgroundColor).opacity(0.92))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(Color.primary.opacity(0.18), lineWidth: 1)
+            )
+            .cornerRadius(5)
+            .position(x: clampedX, y: 12)
+    }
+
+    private func nearestPoint(forX x: CGFloat, coords: [CGPoint]) -> (sample: ChartPoint, coord: CGPoint)? {
+        guard coords.count == points.count, !coords.isEmpty else { return nil }
+        var bestIdx = 0
+        var bestDist = abs(coords[0].x - x)
+        for i in 1..<coords.count {
+            let d = abs(coords[i].x - x)
+            if d < bestDist {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        return (points[bestIdx], coords[bestIdx])
+    }
+
+    private func yPosition(for value: Double, height: CGFloat, minV: Double, maxV: Double) -> CGFloat {
+        let span = max(maxV - minV, 1.0)
+        let padY: CGFloat = 5
+        let normY = (value - minV) / span
+        return (height - padY) - CGFloat(normY) * (height - padY * 2)
+    }
+
+    private func normalizedPoints(in size: CGSize, minV: Double, maxV: Double) -> [CGPoint] {
+        guard points.count >= 2, size.width > 0, size.height > 0 else { return [] }
+        return points.enumerated().map { idx, pt in
+            let x = size.width * CGFloat(idx) / CGFloat(max(points.count - 1, 1))
+            let y = yPosition(for: pt.value, height: size.height, minV: minV, maxV: maxV)
             return CGPoint(x: x, y: y)
         }
     }
@@ -114,5 +282,26 @@ public struct SparklineView: View {
             path.closeSubpath()
         }
         return path
+    }
+
+    private func formatWithUnit(_ val: Double) -> String {
+        if unitSuffix.isEmpty {
+            return formatVal(val)
+        }
+        return "\(formatVal(val)) \(unitSuffix)"
+    }
+
+    private func formatVal(_ val: Double) -> String {
+        if unitSuffix == "Мбит/с" {
+            return val < 1.0 ? String(format: "%.2f", val) : String(format: "%.1f", val)
+        }
+        return "\(Int(val.rounded()))"
+    }
+
+    private func formatScale(_ val: Double) -> String {
+        if unitSuffix == "Мбит/с" {
+            return val < 10.0 ? String(format: "%.1f", val) : "\(Int(val.rounded()))"
+        }
+        return "\(Int(val.rounded()))"
     }
 }

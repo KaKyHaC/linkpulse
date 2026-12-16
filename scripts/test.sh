@@ -9,12 +9,15 @@ echo "==> Compiling unit tests..."
 swiftc \
   -target arm64-apple-macosx12.0 \
   -sdk "$SDK_PATH" \
+  -framework AppKit \
+  -framework SwiftUI \
   -framework Foundation \
   -framework CoreWLAN \
   -framework SystemConfiguration \
   -framework UserNotifications \
   -framework Combine \
   "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/HealthColor.swift" \
   "$ROOT_DIR/Sources/ShellRunner.swift" \
   "$ROOT_DIR/Sources/NetworkDiscovery.swift" \
   "$ROOT_DIR/Sources/InterfaceProber.swift" \
