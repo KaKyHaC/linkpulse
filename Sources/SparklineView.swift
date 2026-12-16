@@ -46,8 +46,10 @@ public struct SparklineView: View {
     public let points: [ChartPoint]
     public let isLowerBetter: Bool
     public let unitSuffix: String
+    public let isSpeedUnit: Bool
     public let fallbackColor: Color
     public let fixedBounds: (min: Double, max: Double)?
+    public let l10n: L10n
 
     @State private var hoverX: CGFloat?
 
@@ -60,15 +62,19 @@ public struct SparklineView: View {
     public init(
         points: [ChartPoint],
         isLowerBetter: Bool,
-        unitSuffix: String = "мс",
+        unitSuffix: String = "ms",
+        isSpeedUnit: Bool = false,
         fallbackColor: Color = .green,
-        fixedBounds: (min: Double, max: Double)? = nil
+        fixedBounds: (min: Double, max: Double)? = nil,
+        l10n: L10n = L10n(lang: .en)
     ) {
         self.points = points
         self.isLowerBetter = isLowerBetter
         self.unitSuffix = unitSuffix
+        self.isSpeedUnit = isSpeedUnit
         self.fallbackColor = fallbackColor
         self.fixedBounds = fixedBounds
+        self.l10n = l10n
     }
 
     public var body: some View {
@@ -159,7 +165,7 @@ public struct SparklineView: View {
                 } else {
                     HStack {
                         Spacer()
-                        Text("Сбор замеров...")
+                        Text(l10n.collectingSamples)
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
                         Spacer()
@@ -171,11 +177,11 @@ public struct SparklineView: View {
 
             if points.count >= 2 {
                 HStack {
-                    Text("Мин: \(formatWithUnit(minVal))")
+                    Text("\(l10n.chartMin): \(formatWithUnit(minVal))")
                     Spacer()
-                    Text("Сред: \(formatWithUnit(avgVal))")
+                    Text("\(l10n.chartAvg): \(formatWithUnit(avgVal))")
                     Spacer()
-                    Text("Макс: \(formatWithUnit(maxVal))")
+                    Text("\(l10n.chartMax): \(formatWithUnit(maxVal))")
                 }
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundColor(.secondary)
@@ -292,14 +298,14 @@ public struct SparklineView: View {
     }
 
     private func formatVal(_ val: Double) -> String {
-        if unitSuffix == "Мбит/с" {
+        if isSpeedUnit {
             return val < 1.0 ? String(format: "%.2f", val) : String(format: "%.1f", val)
         }
         return "\(Int(val.rounded()))"
     }
 
     private func formatScale(_ val: Double) -> String {
-        if unitSuffix == "Мбит/с" {
+        if isSpeedUnit {
             return val < 10.0 ? String(format: "%.1f", val) : "\(Int(val.rounded()))"
         }
         return "\(Int(val.rounded()))"

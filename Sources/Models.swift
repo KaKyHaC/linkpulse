@@ -26,7 +26,7 @@ public enum ChannelKind: String, Codable, Equatable {
         case .androidUSB: return "Android"
         case .ethernet: return "Ethernet"
         case .bluetooth: return "Bluetooth"
-        case .other: return "Сеть"
+        case .other: return "Network"
         }
     }
 }
@@ -39,10 +39,10 @@ public enum ChannelStatus: String, Codable, Equatable {
 
     public var label: String {
         switch self {
-        case .healthy: return "Отлично"
-        case .degraded: return "Слабо"
-        case .offline: return "Нет сети"
-        case .probing: return "Проверка"
+        case .healthy: return "Excellent"
+        case .degraded: return "Weak"
+        case .offline: return "Offline"
+        case .probing: return "Probing"
         }
     }
 }
@@ -147,9 +147,9 @@ public struct NetworkChannel: Identifiable, Equatable {
 }
 
 public enum FailoverMode: String, Codable, CaseIterable, Identifiable {
-    case auto = "Авто"
-    case locked = "Фикс"
-    case paused = "Пауза"
+    case auto = "Auto"
+    case locked = "Lock"
+    case paused = "Pause"
 
     public var id: String { rawValue }
 }
@@ -164,10 +164,10 @@ public enum SpeedtestIntervalOption: Int, Codable, CaseIterable, Identifiable {
 
     public var title: String {
         switch self {
-        case .oneMinute: return "1 мин"
-        case .twoMinutes: return "2 мин"
-        case .fiveMinutes: return "5 мин"
-        case .manualOnly: return "Вручную"
+        case .oneMinute: return "1 min"
+        case .twoMinutes: return "2 min"
+        case .fiveMinutes: return "5 min"
+        case .manualOnly: return "Manual"
         }
     }
 }
@@ -201,14 +201,15 @@ public struct ChartPoint: Identifiable, Equatable {
 }
 
 public enum SettingsPreset: String, CaseIterable, Identifiable {
-    case eco = "Эконом"
-    case balanced = "Баланс"
-    case max = "Максимум"
+    case eco = "Eco"
+    case balanced = "Balanced"
+    case max = "Max"
 
     public var id: String { rawValue }
 }
 
 public struct AppSettings: Codable, Equatable {
+    public var language: AppLanguage
     public var homeWiFiSSID: String
     public var speedtestIntervalSec: Int
     public var speedtestSizeKB: Int
@@ -224,6 +225,7 @@ public struct AppSettings: Codable, Equatable {
     public var manualHomeInterfaces: [String]
 
     public static let `default` = AppSettings(
+        language: .en,
         homeWiFiSSID: "",
         speedtestIntervalSec: 120,
         speedtestSizeKB: 512,
@@ -240,6 +242,7 @@ public struct AppSettings: Codable, Equatable {
     )
 
     public init(
+        language: AppLanguage = .en,
         homeWiFiSSID: String,
         speedtestIntervalSec: Int,
         speedtestSizeKB: Int = 512,
@@ -254,6 +257,7 @@ public struct AppSettings: Codable, Equatable {
         customNamesByKey: [String: String],
         manualHomeInterfaces: [String]
     ) {
+        self.language = language
         self.homeWiFiSSID = homeWiFiSSID
         self.speedtestIntervalSec = speedtestIntervalSec
         self.speedtestSizeKB = speedtestSizeKB
@@ -272,6 +276,7 @@ public struct AppSettings: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings.default
+        self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? d.language
         self.homeWiFiSSID = try c.decodeIfPresent(String.self, forKey: .homeWiFiSSID) ?? d.homeWiFiSSID
         self.speedtestIntervalSec = try c.decodeIfPresent(Int.self, forKey: .speedtestIntervalSec) ?? d.speedtestIntervalSec
         self.speedtestSizeKB = try c.decodeIfPresent(Int.self, forKey: .speedtestSizeKB) ?? d.speedtestSizeKB

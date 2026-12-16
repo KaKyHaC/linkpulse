@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 
 public struct SetupGuideView: View {
+    public let l10n: L10n
     public let onBack: () -> Void
     @State private var copiedId: String?
 
@@ -9,21 +10,22 @@ public struct SetupGuideView: View {
     private let androidStartCommand = "sudo nohup bettertether >/tmp/bettertether.log 2>&1 &"
     private let androidStopCommand = "sudo pkill bettertether"
 
-    public init(onBack: @escaping () -> Void) {
+    public init(l10n: L10n = L10n(lang: .en), onBack: @escaping () -> Void) {
+        self.l10n = l10n
         self.onBack = onBack
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ZStack {
-                Text("Справка и советы")
+                Text(l10n.guideTitle)
                     .font(.system(size: 13, weight: .semibold))
 
                 HStack {
                     Button(action: onBack) {
                         HStack(spacing: 4) {
                             Image(systemName: "chevron.left")
-                            Text("Назад")
+                            Text(l10n.backButton)
                         }
                         .font(.system(size: 12, weight: .medium))
                     }
@@ -37,52 +39,32 @@ public struct SetupGuideView: View {
                     // 1. iPhone USB
                     guideCard(
                         icon: "iphone",
-                        title: "1. Подключение iPhone по USB (Intel и Apple Silicon)",
+                        title: l10n.guideIPhoneTitle,
                         color: .blue,
-                        steps: [
-                            "Подключи iPhone кабелем к Mac и нажми «Доверять» на экране смартфона.",
-                            "Выключи Wi-Fi на iPhone (чтобы раздавал мобильный интернет, а не роутер).",
-                            "На iPhone: Настройки → Режим модема → «Разрешать другим» (при запросе выбери «Только USB»).",
-                            "Важно на macOS: Системные настройки → Сеть → iPhone USB → сними галочку «Отключить, если не используется», иначе Mac будет гасить USB-сеть при активном Wi-Fi."
-                        ]
+                        steps: l10n.guideIPhoneSteps
                     )
 
-                    // 2. Android USB + Bluetooth (step-by-step with copyable commands)
+                    // 2. Android USB (step-by-step with copyable BetterTether commands)
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 6) {
                             Image(systemName: "cable.connector")
                                 .foregroundColor(.green)
-                            Text("2. Подключение Android по USB")
+                            Text(l10n.guideAndroidTitle)
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
 
-                        stepLine(
-                            num: 1,
-                            text: "Один раз установи BetterTether (готовый бинарник для Intel и Apple Silicon — без Xcode, Homebrew и отключения SIP):"
-                        )
+                        stepLine(num: 1, text: l10n.guideAndroidStep1)
                         copyableCommandRow(id: "install", command: androidInstallCommand)
 
-                        stepLine(
-                            num: 2,
-                            text: "Подключи Android кабелем к Mac и включи на смартфоне: Настройки → Точка доступа и модем → «USB-модем»."
-                        )
+                        stepLine(num: 2, text: l10n.guideAndroidStep2)
 
-                        stepLine(
-                            num: 3,
-                            text: "Запускай каждый раз при подключении (в фоне — окно Терминала можно закрывать):"
-                        )
+                        stepLine(num: 3, text: l10n.guideAndroidStep3)
                         copyableCommandRow(id: "start", command: androidStartCommand)
 
-                        stepLine(
-                            num: 4,
-                            text: "Когда закончил работу — останови процесс:"
-                        )
+                        stepLine(num: 4, text: l10n.guideAndroidStep4)
                         copyableCommandRow(id: "stop", command: androidStopCommand)
 
-                        stepLine(
-                            num: 5,
-                            text: "Альтернатива без терминала: скачай готовый BetterTether.dmg (живёт в трее) либо раздавай интернет с Android по Wi-Fi."
-                        )
+                        stepLine(num: 5, text: l10n.guideAndroidStep5)
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -92,40 +74,25 @@ public struct SetupGuideView: View {
                     // 3. Recommended combinations
                     guideCard(
                         icon: "network",
-                        title: "3. Рекомендуемые связки (2–3 канала без разрывов)",
+                        title: l10n.guideCombosTitle,
                         color: .purple,
-                        steps: [
-                            "2 канала без установки программ: домашний Wi-Fi + iPhone по USB (или Android по Wi-Fi + iPhone по USB — полная скорость обоих каналов).",
-                            "3 канала одновременно: домашний Wi-Fi + iPhone по USB + Android по USB через BetterTether — всё мониторится параллельно.",
-                            "Примечание про Bluetooth: начиная с macOS 12 Monterey Apple убрала системную поддержку Bluetooth-модема (Bluetooth PAN), поэтому для резервных каналов на Mac используются USB и Wi-Fi."
-                        ]
+                        steps: l10n.guideCombosSteps
                     )
 
                     // 4. LinkPulse features
                     guideCard(
                         icon: "waveform.path.ecg",
-                        title: "4. Функции LinkPulse",
+                        title: l10n.guideFeaturesTitle,
                         color: .teal,
-                        steps: [
-                            "Auto (↻) — мониторит все подключённые каналы параллельно без разрывов. Меняет маршрут при обрыве (~10 сек) или когда другой канал стабильно быстрее (~20 сек, пауза от дёргания 45 сек).",
-                            "Lock (🔒) — замораживает текущий канал на время важного созвона (Zoom / Meet), при этом мониторинг других каналов продолжается.",
-                            "Pause (⏸) — отключает автопереключение, оставляя только мониторинг и ручной выбор.",
-                            "Домашний Wi-Fi (🏠) — отметь домашнюю сеть иконкой домика. Как только на ней вернётся стабильный интернет, LinkPulse вернёт трафик обратно и пришлёт уведомление.",
-                            "Балл комфорта (0–100) — считается от скорости загрузки (логарифмическая шкала) минус штрафы за потери пакетов (−2.5 за каждый %), высокий пинг (>60 мс) и джиттер (>20 мс).",
-                            "Выключить и вернуть как было — восстанавливает исходный порядок сетей macOS за долю секунды."
-                        ]
+                        steps: l10n.guideFeaturesSteps
                     )
 
                     // 5. FAQ
                     guideCard(
                         icon: "questionmark.circle",
-                        title: "5. Частые проблемы (FAQ)",
+                        title: l10n.guideFaqTitle,
                         color: .orange,
-                        steps: [
-                            "iPhone USB в статусе «Не подключено»: открой «Режим модема» на экране iPhone на 5 секунд, проверь что в Системных настройках снята галочка «Отключить, если не используется», а в Настройки → Сотовая связь → Сотовая сеть передачи данных → Режим модема указан APN internet.",
-                            "Вместо скорости прочерк «—»: канал только подключился или ещё идёт замер. Нажми кнопку ⚡ сверху для внеочередного теста.",
-                            "Во время блэкаута мобильный интернет еле грузит (0.2 Мбит/с): на смартфоне попробуй временно переключить сеть с 4G/LTE на 3G или выбрать другого оператора в нацроуминге."
-                        ]
+                        steps: l10n.guideFaqSteps
                     )
                 }
             }
@@ -161,7 +128,7 @@ public struct SetupGuideView: View {
             Button(action: { copyCommand(id: id, command: command) }) {
                 HStack(spacing: 3) {
                     Image(systemName: isCopied ? "checkmark.circle.fill" : "doc.on.doc")
-                    Text(isCopied ? "Скопировано" : "Копировать")
+                    Text(isCopied ? l10n.copiedButton : l10n.copyButton)
                 }
                 .font(.system(size: 11, weight: .medium))
             }

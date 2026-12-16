@@ -17,6 +17,7 @@ swiftc \
   -framework UserNotifications \
   -framework Combine \
   "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/Localization.swift" \
   "$ROOT_DIR/Sources/HealthColor.swift" \
   "$ROOT_DIR/Sources/ShellRunner.swift" \
   "$ROOT_DIR/Sources/NetworkDiscovery.swift" \

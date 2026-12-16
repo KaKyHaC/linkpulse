@@ -14,16 +14,17 @@ public struct SettingsView: View {
     }
 
     public var body: some View {
+        let l = engine.l10n
         VStack(alignment: .leading, spacing: 12) {
             ZStack {
-                Text("Настройки")
+                Text(l.settingsTitle)
                     .font(.system(size: 13, weight: .semibold))
 
                 HStack {
                     Button(action: onBack) {
                         HStack(spacing: 4) {
                             Image(systemName: "chevron.left")
-                            Text("Назад")
+                            Text(l.backButton)
                         }
                         .font(.system(size: 12, weight: .medium))
                     }
@@ -34,36 +35,54 @@ public struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    // Language selector (instant live switch)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(l.languageLabel)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.secondary)
+
+                        Picker("", selection: Binding(
+                            get: { engine.settings.language },
+                            set: { engine.settings.language = $0 }
+                        )) {
+                            ForEach(AppLanguage.allCases) { lang in
+                                Text(lang.displayName).tag(lang)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+
                     // Presets
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Профили (1 клик)")
+                        Text(l.presetsHeader)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(.secondary)
 
                         HStack(spacing: 6) {
-                            presetButton(.eco, subtitle: "10с / 256КБ")
-                            presetButton(.balanced, subtitle: "5с / 512КБ")
-                            presetButton(.max, subtitle: "3с / 1МБ")
+                            presetButton(.eco, title: l.presetTitle(.eco), subtitle: l.presetEcoSub)
+                            presetButton(.balanced, title: l.presetTitle(.balanced), subtitle: l.presetBalancedSub)
+                            presetButton(.max, title: l.presetTitle(.max), subtitle: l.presetMaxSub)
                         }
                     }
 
                     // Basic settings
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Основные")
+                        Text(l.basicHeader)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(.secondary)
 
                         // Home Wi-Fi SSID
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Домашний Wi-Fi (приоритетный возврат)")
+                            Text(l.homeWiFiLabel)
                                 .font(.system(size: 12, weight: .semibold))
 
                             HStack(spacing: 6) {
-                                TextField("Например: Home_WiFi", text: $homeSSIDInput)
+                                TextField(l.homeWiFiPlaceholder, text: $homeSSIDInput)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 12))
 
-                                Button("Сохранить") {
+                                Button(l.saveButton) {
                                     engine.settings.homeWiFiSSID = homeSSIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -73,7 +92,7 @@ public struct SettingsView: View {
                             if let currentWiFiSSID = engine.channels.first(where: { $0.kind == .wifi })?.ssid,
                                !currentWiFiSSID.isEmpty,
                                currentWiFiSSID != engine.settings.homeWiFiSSID {
-                                Button("Взять текущий Wi-Fi: \(currentWiFiSSID)") {
+                                Button(l.useCurrentWiFi(currentWiFiSSID)) {
                                     homeSSIDInput = currentWiFiSSID
                                     engine.settings.homeWiFiSSID = currentWiFiSSID
                                 }
@@ -86,7 +105,7 @@ public struct SettingsView: View {
 
                         // Speedtest interval
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Частота замера скорости")
+                            Text(l.speedtestFreqLabel)
                                 .font(.system(size: 12, weight: .semibold))
 
                             Picker("", selection: Binding(
@@ -94,7 +113,7 @@ public struct SettingsView: View {
                                 set: { engine.settings.speedtestIntervalSec = $0 }
                             )) {
                                 ForEach(SpeedtestIntervalOption.allCases) { opt in
-                                    Text(opt.title).tag(opt.rawValue)
+                                    Text(l.speedtestIntervalTitle(opt)).tag(opt.rawValue)
                                 }
                             }
                             .pickerStyle(.segmented)
@@ -103,23 +122,23 @@ public struct SettingsView: View {
 
                         // Test payload size
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Размер тестового пакета")
+                            Text(l.payloadSizeLabel)
                                 .font(.system(size: 12, weight: .semibold))
 
                             Picker("", selection: Binding(
                                 get: { engine.settings.speedtestSizeKB },
                                 set: { engine.settings.speedtestSizeKB = $0 }
                             )) {
-                                Text("256 КБ").tag(256)
-                                Text("512 КБ").tag(512)
-                                Text("1 МБ").tag(1024)
-                                Text("2 МБ").tag(2048)
+                                Text(l.sizeKB(256)).tag(256)
+                                Text(l.sizeKB(512)).tag(512)
+                                Text(l.sizeKB(1024)).tag(1024)
+                                Text(l.sizeKB(2048)).tag(2048)
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
                         }
 
-                        Toggle("Компактный вид в Menu Bar (только точка и Мбит)", isOn: Binding(
+                        Toggle(l.compactMenuBarLabel, isOn: Binding(
                             get: { engine.settings.compactMenuBar },
                             set: { engine.settings.compactMenuBar = $0 }
                         ))
@@ -131,57 +150,57 @@ public struct SettingsView: View {
 
                     // Advanced settings
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Продвинутые")
+                        Text(l.advancedHeader)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(.secondary)
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Интервал проверки основного канала")
+                            Text(l.primaryCheckIntervalLabel)
                                 .font(.system(size: 12, weight: .semibold))
 
                             Picker("", selection: Binding(
                                 get: { engine.settings.pingIntervalSec },
                                 set: { engine.settings.pingIntervalSec = $0 }
                             )) {
-                                Text("3 сек").tag(3)
-                                Text("5 сек").tag(5)
-                                Text("10 сек").tag(10)
-                                Text("15 сек").tag(15)
+                                Text(l.secFull(3)).tag(3)
+                                Text(l.secFull(5)).tag(5)
+                                Text(l.secFull(10)).tag(10)
+                                Text(l.secFull(15)).tag(15)
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
                         }
 
                         VStack(alignment: .leading, spacing: 3) {
-                            Toggle("Адаптивный опрос резервов", isOn: Binding(
+                            Toggle(l.adaptiveBackupLabel, isOn: Binding(
                                 get: { engine.settings.adaptiveBackupProbing },
                                 set: { engine.settings.adaptiveBackupProbing = $0 }
                             ))
                             .font(.system(size: 11.5, weight: .medium))
 
-                            Text("Реже проверяет резервные каналы, когда основной стабилен (≥70 баллов), экономя батарею и трафик.")
+                            Text(l.adaptiveBackupDesc)
                                 .font(.system(size: 10))
                                 .foregroundColor(.secondary)
                         }
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Пакетов в одном пинге")
+                            Text(l.packetsPerPingLabel)
                                 .font(.system(size: 12, weight: .semibold))
 
                             Picker("", selection: Binding(
                                 get: { engine.settings.pingPacketCount },
                                 set: { engine.settings.pingPacketCount = $0 }
                             )) {
-                                Text("2 пакета").tag(2)
-                                Text("4 пакета").tag(4)
-                                Text("6 пакетов").tag(6)
+                                Text(l.packetsShort(2)).tag(2)
+                                Text(l.packetsShort(4)).tag(4)
+                                Text(l.packetsShort(6)).tag(6)
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
                         }
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Хост для проверки пинга")
+                            Text(l.pingHostLabel)
                                 .font(.system(size: 12, weight: .semibold))
 
                             HStack(spacing: 6) {
@@ -203,7 +222,7 @@ public struct SettingsView: View {
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 11, design: .monospaced))
 
-                                Button("ОК") {
+                                Button(l.okButton) {
                                     let trimmed = pingHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
                                     engine.settings.pingTargetHost = trimmed.isEmpty ? "1.1.1.1" : trimmed
                                 }
@@ -214,7 +233,7 @@ public struct SettingsView: View {
 
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
-                                Text("Порог потерь для аварийного перехода:")
+                                Text(l.lossThresholdLabel)
                                     .font(.system(size: 11.5))
                                 Spacer()
                                 Text("\(Int(engine.settings.emergencyLossThresholdPct))%")
@@ -232,23 +251,23 @@ public struct SettingsView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Пауза от дёргания (Cooldown)")
+                            Text(l.cooldownLabel)
                                 .font(.system(size: 12, weight: .semibold))
 
                             Picker("", selection: Binding(
                                 get: { Int(engine.settings.antiFlapCooldownSec) },
                                 set: { engine.settings.antiFlapCooldownSec = TimeInterval($0) }
                             )) {
-                                Text("15с").tag(15)
-                                Text("30с").tag(30)
-                                Text("45с").tag(45)
-                                Text("60с").tag(60)
+                                Text(l.secShort(15)).tag(15)
+                                Text(l.secShort(30)).tag(30)
+                                Text(l.secShort(45)).tag(45)
+                                Text(l.secShort(60)).tag(60)
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
                         }
 
-                        Button("Сбросить настройки по умолчанию") {
+                        Button(l.resetDefaultsButton) {
                             engine.resetSettingsToDefault()
                             pingHostInput = engine.settings.pingTargetHost
                         }
@@ -264,23 +283,23 @@ public struct SettingsView: View {
                         HStack {
                             Image(systemName: engine.isAuthorized ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
                                 .foregroundColor(engine.isAuthorized ? .green : .orange)
-                            Text(engine.isAuthorized ? "Системное правило установлено" : "Разрешение не выдано")
+                            Text(engine.isAuthorized ? l.ruleInstalled : l.ruleMissing)
                                 .font(.system(size: 12, weight: .semibold))
                         }
 
-                        Text("Файл /etc/sudoers.d/linkpulse даёт право менять только порядок сетей без постоянного ввода пароля.")
+                        Text(l.ruleExplanation)
                             .font(.system(size: 10.5))
                             .foregroundColor(.secondary)
 
                         HStack {
                             if engine.isAuthorized {
-                                Button("Удалить системное правило") {
+                                Button(l.removeRuleButton) {
                                     Task { await engine.removeSystemAuthorization() }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                             } else {
-                                Button("Разрешить автопереключение (1 раз)") {
+                                Button(l.allowRuleButton) {
                                     Task { await engine.authorizeSystemSwitching() }
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -298,11 +317,11 @@ public struct SettingsView: View {
         .padding(14)
     }
 
-    private func presetButton(_ preset: SettingsPreset, subtitle: String) -> some View {
+    private func presetButton(_ preset: SettingsPreset, title: String, subtitle: String) -> some View {
         let isMatch = (engine.settings == engine.settings.applyingPreset(preset))
         return Button(action: { engine.applyPreset(preset) }) {
             VStack(spacing: 2) {
-                Text(preset.rawValue)
+                Text(title)
                     .font(.system(size: 11.5, weight: .semibold))
                 Text(subtitle)
                     .font(.system(size: 9.5))

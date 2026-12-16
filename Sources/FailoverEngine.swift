@@ -62,6 +62,10 @@ public final class FailoverEngine: ObservableObject {
         }
     }
 
+    public var l10n: L10n {
+        L10n(lang: settings.language)
+    }
+
     public var activeChannel: NetworkChannel? {
         channels.first(where: { $0.isActive }) ?? channels.first
     }
@@ -88,6 +92,21 @@ public final class FailoverEngine: ObservableObject {
         self.settings = loaded
         self.switcher = RouteSwitcher(settingsStore: settingsStore)
         self.isAuthorized = switcher.isAuthorized()
+    }
+
+    public init(
+        demoChannels: [NetworkChannel],
+        demoEvents: [SwitchEvent] = [],
+        mode: FailoverMode = .auto,
+        isAuthorized: Bool = true,
+        settings: AppSettings = .default
+    ) {
+        self.settings = settings
+        self.switcher = RouteSwitcher(settingsStore: settingsStore)
+        self.channels = demoChannels
+        self.events = demoEvents
+        self.mode = mode
+        self.isAuthorized = isAuthorized
     }
 
     public func start() {
@@ -145,9 +164,9 @@ public final class FailoverEngine: ObservableObject {
         isAuthorized = ok
         if ok {
             lastError = nil
-            notifier.send(title: "LinkPulse", body: "Автопереключение разрешено")
+            notifier.send(title: "LinkPulse", body: l10n.notifAuthGranted)
         } else {
-            lastError = "Не удалось установить системное правило"
+            lastError = l10n.errInstallRule
         }
     }
 
@@ -172,7 +191,7 @@ public final class FailoverEngine: ObservableObject {
                 allChannels: self.channels,
                 allEnabledServiceNames: self.enabledServiceNames
             )
-            self.handleSwitchOutcome(outcome, fromName: prevName, toChannel: target, reason: "Вручную")
+            self.handleSwitchOutcome(outcome, fromName: prevName, toChannel: target, reason: self.l10n.reasonManual, isManual: true)
         }
     }
 
@@ -426,7 +445,7 @@ public final class FailoverEngine: ObservableObject {
                 outcome,
                 fromName: prevName,
                 toChannel: targetChannel,
-                reason: decision.reason ?? "Автопереключение",
+                reason: decision.reason ?? l10n.reasonAutoSwitch,
                 isHomeFailback: decision.isHomeFailback
             )
         }
@@ -437,7 +456,8 @@ public final class FailoverEngine: ObservableObject {
         fromName: String,
         toChannel: NetworkChannel,
         reason: String,
-        isHomeFailback: Bool = false
+        isHomeFailback: Bool = false,
+        isManual: Bool = false
     ) {
         switch outcome {
         case .success:
@@ -458,18 +478,18 @@ public final class FailoverEngine: ObservableObject {
             if isHomeFailback || hasNotifiedHomeDown && toChannel.isHomeWiFi {
                 hasNotifiedHomeDown = false
                 notifier.send(
-                    title: "Домашний Wi-Fi снова работает!",
-                    body: "Трафик возвращён на \(toChannel.displayName)"
+                    title: l10n.notifHomeTitle,
+                    body: l10n.notifHomeBody(toChannel.displayName)
                 )
-            } else if reason != "Вручную" {
+            } else if !isManual {
                 notifier.send(
-                    title: "LinkPulse: переключено на \(toChannel.displayName)",
+                    title: l10n.notifSwitchedTitle(toChannel.displayName),
                     body: reason
                 )
             }
         case .needsAuthorization:
             isAuthorized = false
-            lastError = "Требуется 1-кратное разрешение в меню"
+            lastError = l10n.errAuthRequired
         case .failed(let msg):
             lastError = msg
         }
@@ -550,9 +570,10 @@ public final class FailoverEngine: ObservableObject {
             if isHomeStable {
                 nextHomeStreak += 1
                 if nextHomeStreak >= 3 {
+                    let l = L10n(lang: input.settings.language)
                     return FailoverDecisionOutput(
                         targetInterface: home.interfaceName,
-                        reason: "Вернулся домашний Wi-Fi",
+                        reason: l.reasonHomeRecovered,
                         isHomeFailback: true,
                         nextEmergencyBadStreak: 0,
                         nextBetterCandidateStreak: [:],
@@ -584,9 +605,10 @@ public final class FailoverEngine: ObservableObject {
                     })
                     .sorted(by: { $0.score > $1.score })
                     .first {
+                    let l = L10n(lang: input.settings.language)
                     return FailoverDecisionOutput(
                         targetInterface: bestBackup.interfaceName,
-                        reason: !active.httpOK ? "Обрыв связи" : "Потери \(Int(active.packetLossPct))%",
+                        reason: !active.httpOK ? l.reasonLinkLost : l.reasonPacketLoss(Int(active.packetLossPct)),
                         isHomeFailback: bestBackup.isHomeWiFi,
                         nextEmergencyBadStreak: 0,
                         nextBetterCandidateStreak: [:],
@@ -640,9 +662,10 @@ public final class FailoverEngine: ObservableObject {
         }
 
         if let upgrade = chosenUpgrade {
+            let l = L10n(lang: input.settings.language)
             return FailoverDecisionOutput(
                 targetInterface: upgrade.interfaceName,
-                reason: "Быстрее (оценка \(upgrade.score) vs \(active.score))",
+                reason: l.reasonFaster(newScore: upgrade.score, oldScore: active.score),
                 isHomeFailback: upgrade.isHomeWiFi,
                 nextEmergencyBadStreak: 0,
                 nextBetterCandidateStreak: [:],

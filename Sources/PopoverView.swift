@@ -1,16 +1,24 @@
 import SwiftUI
 
-private enum PopoverTab {
+public enum PopoverTab {
     case dashboard
     case guide
     case settings
 }
 
 private enum ChartMetric: String, CaseIterable, Identifiable {
-    case score = "Балл"
-    case ping = "Пинг"
-    case speed = "Скорость"
+    case score
+    case ping
+    case speed
     var id: String { rawValue }
+
+    func title(_ l: L10n) -> String {
+        switch self {
+        case .score: return l.chartScore
+        case .ping: return l.chartPing
+        case .speed: return l.chartSpeed
+        }
+    }
 }
 
 private struct PulsingStatusDot: View {
@@ -50,7 +58,7 @@ public struct PopoverView: View {
     @ObservedObject public var engine: FailoverEngine
     public let onQuitAndRestore: () -> Void
 
-    @State private var tab: PopoverTab = .dashboard
+    @State private var tab: PopoverTab
     @State private var chartMetric: ChartMetric = .score
     @State private var renamingInterface: String?
     @State private var renameDraft: String = ""
@@ -61,18 +69,20 @@ public struct PopoverView: View {
         return df
     }()
 
-    public init(engine: FailoverEngine, onQuitAndRestore: @escaping () -> Void) {
+    public init(engine: FailoverEngine, initialTab: PopoverTab = .dashboard, onQuitAndRestore: @escaping () -> Void) {
         self.engine = engine
+        self._tab = State(initialValue: initialTab)
         self.onQuitAndRestore = onQuitAndRestore
     }
 
     public var body: some View {
+        let l = engine.l10n
         Group {
             switch tab {
             case .dashboard:
-                dashboardView
+                dashboardView(l)
             case .guide:
-                SetupGuideView(onBack: { tab = .dashboard })
+                SetupGuideView(l10n: l, onBack: { tab = .dashboard })
             case .settings:
                 SettingsView(engine: engine, onBack: { tab = .dashboard })
             }
@@ -85,12 +95,12 @@ public struct PopoverView: View {
         return engine.channels.filter { $0.interfaceName != active.interfaceName }
     }
 
-    private var dashboardView: some View {
+    private func dashboardView(_ l: L10n) -> some View {
         VStack(spacing: 10) {
-            headerBar
+            headerBar(l)
 
             if !engine.isAuthorized {
-                authorizationBanner
+                authorizationBanner(l)
             }
 
             if let err = engine.lastError {
@@ -110,44 +120,44 @@ public struct PopoverView: View {
             ScrollView {
                 VStack(spacing: 10) {
                     if let active = engine.activeChannel {
-                        heroCard(active)
+                        heroCard(active, l: l)
                     } else {
-                        emptyStateCard
+                        emptyStateCard(l)
                     }
 
-                    backupChannelsSection
+                    backupChannelsSection(l)
 
                     if !engine.events.isEmpty {
-                        eventsSection
+                        eventsSection(l)
                     }
                 }
             }
 
-            footerBar
+            footerBar(l)
         }
         .padding(14)
     }
 
     // MARK: - Header
 
-    private var headerBar: some View {
+    private func headerBar(_ l: L10n) -> some View {
         ZStack {
             // Centered 3-mode pill
             HStack(spacing: 2) {
                 modeIconButton(
                     targetMode: .auto,
                     icon: "arrow.triangle.2.circlepath",
-                    tooltip: "Auto — автоматическое переключение на лучший канал"
+                    tooltip: l.tooltipAuto
                 )
                 modeIconButton(
                     targetMode: .locked,
                     icon: "lock.fill",
-                    tooltip: "Lock — зафиксировать текущий канал (удобно для звонков)"
+                    tooltip: l.tooltipLock
                 )
                 modeIconButton(
                     targetMode: .paused,
                     icon: "pause.fill",
-                    tooltip: "Pause — остановить автопереключение, только мониторинг"
+                    tooltip: l.tooltipPause
                 )
             }
             .padding(2)
@@ -177,7 +187,7 @@ public struct PopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("Замерить скорость всех каналов сейчас")
+                    .help(l.tooltipSpeedtest)
 
                     Button(action: { tab = .guide }) {
                         Image(systemName: "questionmark.circle")
@@ -185,7 +195,7 @@ public struct PopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("Справка и советы по подключению")
+                    .help(l.tooltipGuide)
 
                     Button(action: { tab = .settings }) {
                         Image(systemName: "gearshape")
@@ -193,7 +203,7 @@ public struct PopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("Настройки")
+                    .help(l.tooltipSettings)
                 }
             }
         }
@@ -215,23 +225,23 @@ public struct PopoverView: View {
 
     // MARK: - Auth Banner
 
-    private var authorizationBanner: some View {
+    private func authorizationBanner(_ l: L10n) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "checkmark.shield.fill")
                 .font(.system(size: 16))
                 .foregroundColor(.accentColor)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Нужно разрешение на смену сетей")
+                Text(l.authTitle)
                     .font(.system(size: 11.5, weight: .semibold))
-                Text("1 раз подтверди паролем — дальше всё само")
+                Text(l.authSubtitle)
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
             }
 
             Spacer()
 
-            Button("Разрешить") {
+            Button(l.authAllow) {
                 Task { await engine.authorizeSystemSwitching() }
             }
             .buttonStyle(.borderedProminent)
@@ -244,7 +254,7 @@ public struct PopoverView: View {
 
     // MARK: - Hero Active Card
 
-    private func heroCard(_ ch: NetworkChannel) -> some View {
+    private func heroCard(_ ch: NetworkChannel, l: L10n) -> some View {
         let color = HealthColor.swiftUIColor(score: ch.score, status: ch.status)
         let chartPoints: [ChartPoint] = ch.history.compactMap { sample in
             switch chartMetric {
@@ -261,8 +271,8 @@ public struct PopoverView: View {
         let chartUnit: String = {
             switch chartMetric {
             case .score: return ""
-            case .ping: return "мс"
-            case .speed: return "Мбит/с"
+            case .ping: return l.unitMs
+            case .speed: return l.unitMbps
             }
         }()
 
@@ -283,7 +293,7 @@ public struct PopoverView: View {
                             .font(.system(size: 14, weight: .bold))
                             .lineLimit(1)
 
-                        Text("АКТИВНЫЙ")
+                        Text(l.activeBadge)
                             .font(.system(size: 8.5, weight: .bold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
@@ -298,7 +308,7 @@ public struct PopoverView: View {
                         }
                     }
 
-                    Text("\(ch.interfaceName) • \(ch.ipAddress) • \(ch.status.label)")
+                    Text("\(ch.interfaceName) • \(ch.ipAddress) • \(l.statusLabel(ch.status))")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                 }
@@ -313,7 +323,7 @@ public struct PopoverView: View {
                                 .foregroundColor(ch.isHomeWiFi ? .blue : .secondary.opacity(0.45))
                         }
                         .buttonStyle(.plain)
-                        .help("Отметить как домашний Wi-Fi (приоритетный возврат)")
+                        .help(l.homeWiFiTooltip)
                     }
 
                     Button(action: { toggleRename(for: ch) }) {
@@ -322,13 +332,13 @@ public struct PopoverView: View {
                             .foregroundColor(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("Переименовать канал")
+                    .help(l.renameTooltip)
 
                     VStack(alignment: .trailing, spacing: 1) {
                         Text("\(ch.score)")
                             .font(.system(size: 17, weight: .bold, design: .rounded))
                             .foregroundColor(color)
-                        Text("балл")
+                        Text(l.scoreWord)
                             .font(.system(size: 9))
                             .foregroundColor(.secondary)
                     }
@@ -336,7 +346,7 @@ public struct PopoverView: View {
             }
 
             if renamingInterface == ch.interfaceName {
-                renameBar(interfaceName: ch.interfaceName)
+                renameBar(interfaceName: ch.interfaceName, l: l)
             }
 
             // Continuous gradient Health Score bar
@@ -352,34 +362,34 @@ public struct PopoverView: View {
 
             HStack(spacing: 8) {
                 metricBox(
-                    title: "Скорость",
-                    value: formatSpeed(ch.speedMbps),
+                    title: l.metricSpeed,
+                    value: formatSpeed(ch.speedMbps, unit: l.unitMbps),
                     icon: "speedometer"
                 )
                 metricBox(
-                    title: "Пинг",
-                    value: ch.avgPingMs.map { "\(Int($0.rounded())) мс" } ?? "—",
+                    title: l.metricPing,
+                    value: ch.avgPingMs.map { "\(Int($0.rounded())) \(l.unitMs)" } ?? "—",
                     icon: "timer"
                 )
                 metricBox(
-                    title: "Потери",
+                    title: l.metricLoss,
                     value: "\(Int(ch.packetLossPct.rounded()))%",
                     icon: "exclamationmark.triangle"
                 )
             }
 
             HStack {
-                Text("График")
+                Text(l.graphLabel)
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundColor(.secondary)
                 Spacer()
                 Picker("", selection: $chartMetric) {
                     ForEach(ChartMetric.allCases) { m in
-                        Text(m.rawValue).tag(m)
+                        Text(m.title(l)).tag(m)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 188)
+                .frame(width: 192)
                 .labelsHidden()
             }
 
@@ -387,8 +397,10 @@ public struct PopoverView: View {
                 points: chartPoints,
                 isLowerBetter: chartMetric == .ping,
                 unitSuffix: chartUnit,
+                isSpeedUnit: chartMetric == .speed,
                 fallbackColor: color,
-                fixedBounds: chartMetric == .score ? (0.0, 100.0) : nil
+                fixedBounds: chartMetric == .score ? (0.0, 100.0) : nil,
+                l10n: l
             )
         }
         .padding(12)
@@ -423,43 +435,43 @@ public struct PopoverView: View {
 
     // MARK: - Backup Channels
 
-    private var backupChannelsSection: some View {
+    private func backupChannelsSection(_ l: L10n) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Резервные каналы (\(backupChannels.count))")
+                Text(l.backupChannelsHeader(backupChannels.count))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.secondary)
 
                 if engine.lastBackupMultiplier > 1 && !backupChannels.isEmpty {
-                    Text("×\(engine.lastBackupMultiplier) эконом")
+                    Text(l.ecoMultiplierBadge(engine.lastBackupMultiplier))
                         .font(.system(size: 9, weight: .medium))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.primary.opacity(0.08))
                         .foregroundColor(.secondary)
                         .cornerRadius(4)
-                        .help("Резервы проверяются реже, так как основной канал стабилен")
+                        .help(l.ecoMultiplierTooltip)
                 }
 
                 Spacer()
                 if engine.isProbing {
-                    Text(engine.isRunningSpeedtest ? "Тест скорости..." : "Проверка...")
+                    Text(engine.isRunningSpeedtest ? l.speedTestRunning : l.probingRunning)
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                 }
             }
 
             if backupChannels.isEmpty {
-                noBackupHint
+                noBackupHint(l)
             } else {
                 ForEach(backupChannels) { ch in
-                    backupChannelRow(ch)
+                    backupChannelRow(ch, l: l)
                 }
             }
         }
     }
 
-    private func backupChannelRow(_ ch: NetworkChannel) -> some View {
+    private func backupChannelRow(_ ch: NetworkChannel, l: L10n) -> some View {
         let color = HealthColor.swiftUIColor(score: ch.score, status: ch.status)
         let probingThis = engine.probingInterfaces.contains(ch.interfaceName)
 
@@ -487,7 +499,7 @@ public struct PopoverView: View {
                             .cornerRadius(4)
                     }
 
-                    Text("\(formatSpeed(ch.speedMbps))  •  \(ch.avgPingMs.map { "\(Int($0.rounded())) мс" } ?? "—")  •  потери \(Int(ch.packetLossPct.rounded()))%")
+                    Text("\(formatSpeed(ch.speedMbps, unit: l.unitMbps))  •  \(ch.avgPingMs.map { "\(Int($0.rounded())) \(l.unitMs)" } ?? "—")  •  \(l.lossSummary(Int(ch.packetLossPct.rounded())))")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                 }
@@ -501,7 +513,7 @@ public struct PopoverView: View {
                             .foregroundColor(ch.isHomeWiFi ? .blue : .secondary.opacity(0.45))
                     }
                     .buttonStyle(.plain)
-                    .help("Отметить как домашний Wi-Fi (приоритетный возврат)")
+                    .help(l.homeWiFiTooltip)
                 }
 
                 Button(action: { toggleRename(for: ch) }) {
@@ -510,10 +522,10 @@ public struct PopoverView: View {
                         .foregroundColor(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Переименовать канал")
+                .help(l.renameTooltip)
 
                 if ch.isSwitchable {
-                    Button("Выбрать") {
+                    Button(l.selectButton) {
                         engine.switchManually(to: ch.interfaceName)
                     }
                     .buttonStyle(.bordered)
@@ -522,7 +534,7 @@ public struct PopoverView: View {
             }
 
             if renamingInterface == ch.interfaceName {
-                renameBar(interfaceName: ch.interfaceName)
+                renameBar(interfaceName: ch.interfaceName, l: l)
             }
         }
         .padding(9)
@@ -539,12 +551,12 @@ public struct PopoverView: View {
         }
     }
 
-    private func renameBar(interfaceName: String) -> some View {
+    private func renameBar(interfaceName: String, l: L10n) -> some View {
         HStack(spacing: 6) {
-            TextField("Например: Телефон 1 или Роутер", text: $renameDraft)
+            TextField(l.renamePlaceholder, text: $renameDraft)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11))
-            Button("ОК") {
+            Button(l.okButton) {
                 engine.renameChannel(interfaceName: interfaceName, newName: renameDraft)
                 renamingInterface = nil
             }
@@ -558,20 +570,20 @@ public struct PopoverView: View {
         }
     }
 
-    private var noBackupHint: some View {
+    private func noBackupHint(_ l: L10n) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "cable.connector")
                 .font(.system(size: 15))
                 .foregroundColor(.blue)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Нет резервных каналов")
+                Text(l.noBackupTitle)
                     .font(.system(size: 11.5, weight: .semibold))
-                Text("Подключи смартфон по USB или открой «Справку», чтобы настроить 2-й канал без разрывов.")
+                Text(l.noBackupSubtitle)
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
             }
             Spacer()
-            Button("Справка") {
+            Button(l.guideButton) {
                 tab = .guide
             }
             .buttonStyle(.bordered)
@@ -584,9 +596,9 @@ public struct PopoverView: View {
 
     // MARK: - Events
 
-    private var eventsSection: some View {
+    private func eventsSection(_ l: L10n) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Последние переключения")
+            Text(l.recentSwitches)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.secondary)
 
@@ -611,12 +623,12 @@ public struct PopoverView: View {
         .cornerRadius(8)
     }
 
-    private var emptyStateCard: some View {
+    private func emptyStateCard(_ l: L10n) -> some View {
         VStack(spacing: 8) {
             Image(systemName: "wifi")
                 .font(.system(size: 24))
                 .foregroundColor(.secondary)
-            Text("Поиск сетевых интерфейсов...")
+            Text(l.searchingInterfaces)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundColor(.secondary)
         }
@@ -628,12 +640,12 @@ public struct PopoverView: View {
 
     // MARK: - Footer
 
-    private var footerBar: some View {
+    private func footerBar(_ l: L10n) -> some View {
         Button(action: onQuitAndRestore) {
             HStack(spacing: 6) {
                 Image(systemName: "power")
                     .font(.system(size: 12, weight: .semibold))
-                Text("Выключить и вернуть как было")
+                Text(l.quitAndRestore)
                     .font(.system(size: 12, weight: .semibold))
             }
             .foregroundColor(.red)
@@ -651,11 +663,11 @@ public struct PopoverView: View {
 
     // MARK: - Helpers
 
-    private func formatSpeed(_ speedMbps: Double?) -> String {
+    private func formatSpeed(_ speedMbps: Double?, unit: String) -> String {
         guard let speed = speedMbps else { return "—" }
         if speed < 1.0 {
-            return String(format: "%.2f Мбит/с", speed)
+            return String(format: "%.2f %@", speed, unit)
         }
-        return String(format: "%.1f Мбит/с", speed)
+        return String(format: "%.1f %@", speed, unit)
     }
 }

@@ -101,7 +101,7 @@ public final class RouteSwitcher {
 
         // Unmanaged user-space interface (e.g., TetherKit / androidtether feth*)
         guard let targetGateway = channel.gateway else {
-            return .failed("Нет шлюза для \(channel.interfaceName)")
+            return .failed("No gateway for \(channel.interfaceName)")
         }
 
         // Ensure other interfaces keep scoped default routes so parallel probing continues uninterrupted

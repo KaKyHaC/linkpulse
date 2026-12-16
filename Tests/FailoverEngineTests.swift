@@ -276,6 +276,14 @@ let maxP = AppSettings.default.applyingPreset(.max)
 expect(eco.pingIntervalSec == 10 && eco.speedtestSizeKB == 256 && eco.adaptiveBackupProbing, "eco preset applies expected values")
 expect(maxP.pingIntervalSec == 3 && maxP.speedtestSizeKB == 1024 && !maxP.adaptiveBackupProbing, "max preset applies expected values")
 
+// 16. Test Localization (EN default + UK distinct strings)
+expect(AppSettings.default.language == .en, "default language is English (.en)")
+expect(decodedLegacy?.language == .en, "legacy AppSettings JSON defaults language to .en")
+let lEn = L10n(lang: .en)
+let lUk = L10n(lang: .uk)
+expect(!lEn.settingsTitle.isEmpty && !lUk.settingsTitle.isEmpty && lEn.settingsTitle != lUk.settingsTitle, "EN and UK localizations have distinct non-empty strings")
+expect(!lEn.quitAndRestore.isEmpty && !lUk.quitAndRestore.isEmpty && lEn.quitAndRestore != lUk.quitAndRestore, "EN and UK quit button strings differ")
+
 if failures > 0 {
     fputs("Total failures: \(failures)\n", stderr)
     exit(1)

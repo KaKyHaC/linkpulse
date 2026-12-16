@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SDK_PATH="$(xcrun --show-sdk-path)"
+OUT_DIR="$ROOT_DIR/docs/screenshots"
+BIN_OUT="/tmp/linkpulse_screenshot_bin"
+
+mkdir -p "$OUT_DIR"
+
+echo "==> Compiling screenshot renderer..."
+swiftc \
+  -target arm64-apple-macosx12.0 \
+  -sdk "$SDK_PATH" \
+  -framework AppKit \
+  -framework SwiftUI \
+  -framework CoreWLAN \
+  -framework SystemConfiguration \
+  -framework UserNotifications \
+  -framework Combine \
+  "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/Localization.swift" \
+  "$ROOT_DIR/Sources/HealthColor.swift" \
+  "$ROOT_DIR/Sources/ShellRunner.swift" \
+  "$ROOT_DIR/Sources/NetworkDiscovery.swift" \
+  "$ROOT_DIR/Sources/InterfaceProber.swift" \
+  "$ROOT_DIR/Sources/RouteSwitcher.swift" \
+  "$ROOT_DIR/Sources/NotificationManager.swift" \
+  "$ROOT_DIR/Sources/FailoverEngine.swift" \
+  "$ROOT_DIR/Sources/SparklineView.swift" \
+  "$ROOT_DIR/Sources/SetupGuideView.swift" \
+  "$ROOT_DIR/Sources/SettingsView.swift" \
+  "$ROOT_DIR/Sources/PopoverView.swift" \
+  "$ROOT_DIR/scripts/render_screenshots.swift" \
+  -o "$BIN_OUT"
+
+echo "==> Rendering 2x Retina screenshots..."
+"$BIN_OUT" "$OUT_DIR"
+rm -f "$BIN_OUT"
+
+echo "==> Exporting 256x256 app-icon.png..."
+TMP_ICONSET="/tmp/linkpulse_doc_iconset"
+rm -rf "$TMP_ICONSET"
+swift "$ROOT_DIR/scripts/make_icon.swift" "$TMP_ICONSET"
+cp "$TMP_ICONSET/icon_128x128@2x.png" "$OUT_DIR/app-icon.png"
+rm -rf "$TMP_ICONSET"
+
+ls -lh "$OUT_DIR"
