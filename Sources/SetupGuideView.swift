@@ -51,7 +51,7 @@ public struct SetupGuideView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "cable.connector")
                                 .foregroundColor(.green)
-                            Text("2. Подключение Android (USB и Bluetooth)")
+                            Text("2. Подключение Android по USB")
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
 
@@ -80,7 +80,7 @@ public struct SetupGuideView: View {
 
                         stepLine(
                             num: 5,
-                            text: "Альтернатива без терминала: скачай готовый BetterTether.dmg (живёт в трее) либо подключи Android через «Bluetooth-модем» или Wi-Fi-точку доступа."
+                            text: "Альтернатива без терминала: скачай готовый BetterTether.dmg (живёт в трее) или используй подключение по Bluetooth ниже."
                         )
                     }
                     .padding(10)
@@ -88,10 +88,24 @@ public struct SetupGuideView: View {
                     .background(Color.primary.opacity(0.05))
                     .cornerRadius(10)
 
-                    // 3. LinkPulse features
+                    // 3. Bluetooth PAN
+                    guideCard(
+                        icon: "antenna.radiowaves.left.and.right",
+                        title: "3. Подключение по Bluetooth (без кабеля и программ — Android / iPhone)",
+                        color: .purple,
+                        steps: [
+                            "Создай пару Mac ↔ смартфон через Системные настройки → Bluetooth.",
+                            "На Android: Настройки → Точка доступа и модем → включи «Bluetooth-модем». На iPhone: Настройки → Режим модема → «Разрешать другим» (выключи Wi-Fi на смартфоне).",
+                            "На Mac: Системные настройки → Сеть → Bluetooth PAN (если его нет в списке — нажми «···» → Добавить службу → Bluetooth PAN) и нажми «Подключить» (либо в меню Bluetooth выбери «Подключиться к сети» рядом со смартфоном).",
+                            "Ограничения Bluetooth PAN: скорость около 1.5–3 Мбит/с (хватает для работы, чатов и звонков, но USB быстрее), и одновременно по Bluetooth PAN к Mac подключается 1 смартфон.",
+                            "Удобная связка на 3 канала без доп. программ: домашний Wi-Fi + iPhone по USB + Android по Bluetooth PAN — все 3 работают параллельно без разрывов."
+                        ]
+                    )
+
+                    // 4. LinkPulse features
                     guideCard(
                         icon: "waveform.path.ecg",
-                        title: "3. Функции LinkPulse",
+                        title: "4. Функции LinkPulse",
                         color: .teal,
                         steps: [
                             "Auto (↻) — мониторит все подключённые каналы параллельно без разрывов. Меняет маршрут при обрыве (~10 сек) или когда другой канал стабильно быстрее (~20 сек, пауза от дёргания 45 сек).",
@@ -103,10 +117,10 @@ public struct SetupGuideView: View {
                         ]
                     )
 
-                    // 4. FAQ
+                    // 5. FAQ
                     guideCard(
                         icon: "questionmark.circle",
-                        title: "4. Частые проблемы (FAQ)",
+                        title: "5. Частые проблемы (FAQ)",
                         color: .orange,
                         steps: [
                             "iPhone USB в статусе «Не подключено»: открой «Режим модема» на экране iPhone на 5 секунд, проверь что в Системных настройках снята галочка «Отключить, если не используется», а в Настройки → Сотовая связь → Сотовая сеть передачи данных → Режим модема указан APN internet.",

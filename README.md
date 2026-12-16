@@ -13,11 +13,12 @@
 
 ## Как подключить смартфоны по USB
 1. **iPhone (Intel и Apple Silicon):** работает **из коробки** — подключи кабелем, нажми «Доверять», включи «Режим модема» и в *Системные настройки → Сеть → iPhone USB* сними галочку «Отключить, если не используется».
-2. **Android (Intel и Apple Silicon):** для RNDIS USB-модема запусти один раз (без Xcode и без Homebrew):
+2. **Android по USB (Intel и Apple Silicon):** для RNDIS USB-модема запусти один раз (без Xcode и без Homebrew):
    ```bash
    ./scripts/setup-android-usb.sh
    ```
-   (Устанавливает готовый бинарник `BetterTether` без отключения SIP и без kext.) После этого при включении USB-модема на смартфоне запускай `sudo bettertether`.
+   (Устанавливает готовый бинарник `BetterTether` без отключения SIP и без kext.) После этого при включении USB-модема на смартфоне запускай `sudo nohup bettertether >/tmp/bettertether.log 2>&1 &`.
+3. **Bluetooth PAN (без кабеля и без программ — Android или iPhone):** создай пару Mac ↔ смартфон по Bluetooth, включи на смартфоне «Bluetooth-модем» / «Режим модема», а на Mac в *Системные настройки → Сеть → Bluetooth PAN* нажми «Подключить». Скорость ~1.5–3 Мбит/с, но работает из коробки!
 
 ## Сборка (Universal Binary для Intel и Apple Silicon)
 ```bash
