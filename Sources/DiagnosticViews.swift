@@ -34,6 +34,9 @@ struct DiagnosticSettings: View {
             Text(l.t("Turning this off clears saved history. Reports open for review before sending.",
                      "Вимкнення очищує історію. Звіт можна переглянути перед надсиланням."))
                 .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            Toggle(l.routeDiagToggle, isOn: $engine.settings.enableRouteDiagnostics)
+            Text(l.routeDiagToggleDesc)
+                .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button(l.t("View logs", "Журнал")) { logs = true; preview = true }
                 Button(l.t("Report a bug", "Повідомити про збій")) { logs = false; preview = true }

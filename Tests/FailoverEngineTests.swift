@@ -592,6 +592,8 @@ freshBackup.speedMbps = nil
 expect(decide(wifiDead, freshBackup, .failoverOnly) == "en5", "emergency accepts fresh HTTPS without speed")
 await testPersistence()
 await testMonitoring(store)
+await testChartAnchorsAndRelativeTime()
+testRouteTracer()
 if failures > 0 {
     fputs("Total failures: \(failures)\n", stderr)
     exit(1)
@@ -776,4 +778,131 @@ private func testPersistence() async {
     let summary = Diagnostics.summary(Data(ips.utf8), pid: 123)
     expect(summary == "EXC_BREAKPOINT\nLinkPulse + 392956 SparklineView.formatVal(_:)", "report includes only permitted crash details")
     expect(Diagnostics.summary(Data(ips.utf8), pid: 999) == nil, "ignore unrelated crash reports")
+}
+
+private func testChartAnchorsAndRelativeTime() async {
+    let now = Date()
+    let en = L10n(lang: .en)
+    let uk = L10n(lang: .uk)
+    expect(RelativeTime.formatAgo(since: now.addingTimeInterval(-24), now: now, l10n: en) == "24s ago", "relative ago seconds EN")
+    expect(RelativeTime.formatAgo(since: now.addingTimeInterval(-305), now: now, l10n: uk) == "5 хв тому", "relative ago minutes UK")
+    expect(RelativeTime.formatAgo(since: now.addingTimeInterval(-4320), now: now, l10n: en) == "1h 12m ago", "relative ago hours+minutes EN")
+    expect(RelativeTime.formatAgo(since: now.addingTimeInterval(15), now: now, l10n: en) == "0s ago", "relative ago clamps future to 0s")
+    expect(RelativeTime.formatUntil(now.addingTimeInterval(245), now: now, l10n: en) == "in 4m", "relative until minutes EN")
+    expect(RelativeTime.formatUntil(now.addingTimeInterval(3600), now: now, l10n: uk) == "через 1 год", "relative until exact hour UK")
+
+    let legacyJSON = #"{"language":"en","homeWiFiSSID":"","speedtestIntervalSec":120,"speedtestSizeKB":512,"pingIntervalSec":5,"pingPacketCount":4,"pingTargetHost":"1.1.1.1","adaptiveBackupProbing":true,"compactMenuBar":false,"emergencyLossThresholdPct":20,"smartUpgradeScoreDelta":20,"antiFlapCooldownSec":45,"customNamesByKey":{},"manualHomeInterfaces":[]}"#
+    let decoded = try? JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
+    expect(decoded?.enableRouteDiagnostics == false, "legacy settings decode enableRouteDiagnostics as false")
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = TelemetryStore(directory: dir)
+    let oldProbe = ProbeSample(timestamp: now.addingTimeInterval(-600), avgPingMs: 20, jitterMs: 1, packetLossPct: 0, httpOK: true, ttfbMs: 80, speedMbps: nil, score: 85)
+    let newProbe = ProbeSample(timestamp: now.addingTimeInterval(-120), avgPingMs: 25, jitterMs: 2, packetLossPct: 0, httpOK: true, ttfbMs: 90, speedMbps: nil, score: 82)
+    db.append([
+        ("k", oldProbe.timestamp, oldProbe, nil),
+        ("k", newProbe.timestamp, newProbe, nil),
+        ("k", now.addingTimeInterval(-420), nil, 10.0),
+        ("k", now.addingTimeInterval(-60), nil, 20.0),
+        ("k", now.addingTimeInterval(-90000), nil, 99.0)
+    ])
+    let fiveMinHistory = await db.read("k", since: now.addingTimeInterval(-300))
+    expect(fiveMinHistory.probes.count == 1 && fiveMinHistory.leadingProbe?.score == 85, "SQLite returns leading probe before 5m window")
+    expect(fiveMinHistory.speeds.count == 1 && fiveMinHistory.leadingSpeed?.value == 10.0, "SQLite returns leading speed before 5m window")
+
+    let anchor = ChartPoint(timestamp: now.addingTimeInterval(-360), value: 10.0)
+    let inWin = ChartPoint(timestamp: now.addingTimeInterval(-120), value: 22.0)
+    let interpolated = SparklineView(
+        points: [inWin], isLowerBetter: false, isSpeedUnit: true,
+        period: 300, end: now, sampleInterval: 300, leadingAnchor: anchor
+    )
+    expect(interpolated.points == [inWin] && interpolated.average == 22.0, "leading anchor does not alter in-window points or average")
+    expect(interpolated.leadingBoundaryValue.map { abs($0 - 13.0) < 0.001 } == true, "linear boundary interpolation at -5m")
+
+    let staleAnchor = ChartPoint(timestamp: now.addingTimeInterval(-1800), value: 10.0)
+    let disconnected = SparklineView(
+        points: [inWin], isLowerBetter: false, isSpeedUnit: true,
+        period: 300, end: now, sampleInterval: 300, leadingAnchor: staleAnchor
+    )
+    expect(disconnected.leadingBoundaryValue == nil, "excessively old anchor does not connect across gap")
+
+    let carryPlot = SparklineView(
+        points: [], isLowerBetter: false, isSpeedUnit: true,
+        period: 300, end: now, sampleInterval: 300,
+        carryForwardReference: anchor
+    )
+    expect(carryPlot.carryForwardReference == anchor, "empty 5m plot accepts fresh carry-forward reference")
+
+    let stalePlot = SparklineView(
+        points: [], isLowerBetter: false, isSpeedUnit: true,
+        period: 300, end: now, sampleInterval: 300,
+        carryForwardReference: nil
+    )
+    expect(stalePlot.carryForwardReference == nil, "stale 5m plot has nil carry-forward reference")
+}
+
+private func testRouteTracer() {
+    let ttlReply = RouteTracer.parseTTLProbeOutput("""
+    PING 1.1.1.1 (1.1.1.1): 56 data bytes
+    92 bytes from 192.168.1.1: Time to live exceeded
+    """, targetIP: "1.1.1.1")
+    expect(ttlReply == .intermediate(ip: "192.168.1.1"), "parses intermediate TTL exceeded hop")
+
+    let destReply = RouteTracer.parseTTLProbeOutput("""
+    64 bytes from 1.1.1.1: icmp_seq=0 ttl=57 time=14.250 ms
+    """, targetIP: "1.1.1.1")
+    expect(destReply == .destination(ip: "1.1.1.1", rttMs: 14.25), "parses destination echo reply")
+
+    expect(RouteTracer.classifyRole(ttl: 1, ip: "192.168.1.1", gateway: "192.168.1.1", isTarget: false) == .router, "classifies hop 1 as router")
+    expect(RouteTracer.classifyRole(ttl: 2, ip: "100.64.12.1", gateway: "192.168.1.1", isTarget: false) == .isp, "classifies CGNAT hop as ISP")
+    expect(RouteTracer.classifyRole(ttl: 5, ip: "172.68.1.1", gateway: "192.168.1.1", isTarget: false) == .transit, "classifies hop 5 as transit")
+
+    let rateLimitedHops = [
+        HopStats(ttl: 1, ip: "192.168.1.1", role: .router, sent: 10, received: 10, minMs: 2, avgMs: 3, maxMs: 5, jitterMs: 0.5),
+        HopStats(ttl: 2, ip: "100.64.0.1", role: .isp, sent: 10, received: 4, minMs: 8, avgMs: 10, maxMs: 14, jitterMs: 1.0),
+        HopStats(ttl: 3, ip: "1.1.1.1", role: .target, sent: 10, received: 10, minMs: 15, avgMs: 16, maxMs: 19, jitterMs: 1.0)
+    ]
+    let rlResult = RouteTracer.diagnose(hops: rateLimitedHops, targetIP: "1.1.1.1")
+    expect(rlResult.diagnosis.bottleneck == .healthy && rlResult.hops[1].rateLimited, "filters intermediate ICMP rate-limit")
+
+    let routerLossHops = [
+        HopStats(ttl: 1, ip: "192.168.1.1", role: .router, sent: 10, received: 7, minMs: 2, avgMs: 12, maxMs: 40, jitterMs: 5),
+        HopStats(ttl: 2, ip: "100.64.0.1", role: .isp, sent: 10, received: 7, minMs: 10, avgMs: 18, maxMs: 45, jitterMs: 5),
+        HopStats(ttl: 3, ip: "1.1.1.1", role: .target, sent: 10, received: 7, minMs: 18, avgMs: 24, maxMs: 55, jitterMs: 6)
+    ]
+    let routerDiag = RouteTracer.diagnose(hops: routerLossHops, targetIP: "1.1.1.1")
+    expect(routerDiag.diagnosis.bottleneck == .router(hop: 1, ip: "192.168.1.1"), "diagnoses router loss")
+
+    let ispLossHops = [
+        HopStats(ttl: 1, ip: "192.168.1.1", role: .router, sent: 10, received: 10, minMs: 2, avgMs: 3, maxMs: 4, jitterMs: 0.5),
+        HopStats(ttl: 2, ip: "100.64.0.1", role: .isp, sent: 10, received: 6, minMs: 12, avgMs: 15, maxMs: 22, jitterMs: 2),
+        HopStats(ttl: 3, ip: "1.1.1.1", role: .target, sent: 10, received: 6, minMs: 20, avgMs: 25, maxMs: 35, jitterMs: 3)
+    ]
+    let ispDiag = RouteTracer.diagnose(hops: ispLossHops, targetIP: "1.1.1.1")
+    expect(ispDiag.diagnosis.bottleneck == .isp(hop: 2, ip: "100.64.0.1"), "diagnoses ISP loss")
+
+    let transitLossHops = [
+        HopStats(ttl: 1, ip: "192.168.1.1", role: .router, sent: 10, received: 10, minMs: 2, avgMs: 3, maxMs: 4, jitterMs: 0.5),
+        HopStats(ttl: 2, ip: "100.64.0.1", role: .isp, sent: 10, received: 10, minMs: 8, avgMs: 10, maxMs: 12, jitterMs: 1),
+        HopStats(ttl: 4, ip: "88.1.2.3", role: .transit, sent: 10, received: 7, minMs: 30, avgMs: 35, maxMs: 50, jitterMs: 4),
+        HopStats(ttl: 5, ip: "1.1.1.1", role: .target, sent: 10, received: 7, minMs: 35, avgMs: 42, maxMs: 60, jitterMs: 4)
+    ]
+    let transitDiag = RouteTracer.diagnose(hops: transitLossHops, targetIP: "1.1.1.1")
+    expect(transitDiag.diagnosis.bottleneck == .transit(hop: 4, ip: "88.1.2.3"), "diagnoses transit loss")
+
+    let ispDeadHops = [
+        HopStats(ttl: 1, ip: "192.168.1.1", role: .router, sent: 10, received: 10, minMs: 2, avgMs: 3, maxMs: 4, jitterMs: 0.5),
+        HopStats(ttl: 2, ip: nil, role: .isp, sent: 10, received: 0)
+    ]
+    let deadDiag = RouteTracer.diagnose(hops: ispDeadHops, targetIP: "1.1.1.1")
+    expect(deadDiag.diagnosis.bottleneck == .isp(hop: 2, ip: nil), "diagnoses ISP outage after router")
+
+    let spikeHops = [
+        HopStats(ttl: 1, ip: "192.168.1.1", role: .router, sent: 10, received: 10, minMs: 2, avgMs: 3, maxMs: 5, jitterMs: 0.5),
+        HopStats(ttl: 2, ip: "100.64.0.1", role: .isp, sent: 10, received: 10, minMs: 75, avgMs: 95, maxMs: 140, jitterMs: 12),
+        HopStats(ttl: 3, ip: "1.1.1.1", role: .target, sent: 10, received: 10, minMs: 82, avgMs: 105, maxMs: 150, jitterMs: 12)
+    ]
+    let spikeDiag = RouteTracer.diagnose(hops: spikeHops, targetIP: "1.1.1.1")
+    expect(spikeDiag.diagnosis.bottleneck == .isp(hop: 2, ip: "100.64.0.1"), "diagnoses latency jump at ISP")
 }

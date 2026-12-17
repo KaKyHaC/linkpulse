@@ -4,6 +4,7 @@ public enum PopoverTab {
     case dashboard
     case guide
     case settings
+    case routeTrace
 }
 
 enum ChartMetric: String, CaseIterable, Identifiable {
@@ -90,9 +91,16 @@ public struct PopoverView: View {
                 SetupGuideView(l10n: l, onBack: { tab = .dashboard })
             case .settings:
                 SettingsView(engine: engine, onBack: { tab = .dashboard })
+            case .routeTrace:
+                RouteTraceView(engine: engine, onBack: { tab = .dashboard })
             }
         }
         .frame(width: 404, height: 610)
+        .onChange(of: engine.settings.enableRouteDiagnostics) { enabled in
+            if !enabled && tab == .routeTrace {
+                tab = .dashboard
+            }
+        }
     }
 
     private var backupChannels: [NetworkChannel] {
@@ -228,7 +236,7 @@ public struct PopoverView: View {
 
                 Spacer()
 
-                HStack(spacing: 6) {
+                HStack(spacing: engine.settings.enableRouteDiagnostics ? 4 : 6) {
                     Button(action: { engine.runSpeedtestNow() }) {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 12, weight: .semibold))
@@ -238,6 +246,16 @@ public struct PopoverView: View {
                     .controlSize(.small)
                     .disabled(engine.isRunningSpeedtest || engine.isSwitching)
                     .help(l.tooltipSpeedtest)
+
+                    if engine.settings.enableRouteDiagnostics {
+                        Button(action: { tab = .routeTrace }) {
+                            Image(systemName: "point.3.connected.trianglepath.dotted")
+                                .font(.system(size: 11.5))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help(l.routeDiagToggle)
+                    }
 
                     Button(action: { tab = .guide }) {
                         Image(systemName: "questionmark.circle")

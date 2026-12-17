@@ -105,31 +105,51 @@ struct ChannelPlot: View {
     @State private var loadedSince: Date?
     @State private var refreshedAt: Date?
 
-    private func points(since start: Date) -> [ChartPoint] {
+    private func extractValue(_ sample: ProbeSample) -> Double? {
+        switch metric {
+        case .score: return Double(sample.score)
+        case .ping: return sample.avgPingMs
+        case .jitter: return sample.jitterMs
+        case .loss: return sample.avgPingMs == nil && sample.httpOK ? nil : sample.packetLossPct
+        case .speed: return nil
+        }
+    }
+
+    private func series(since start: Date) -> (samples: [ChartPoint], anchor: ChartPoint?) {
         if metric == .speed {
             let boundary = ch.speedHistory.first?.timestamp ?? .distantFuture
-            return archive.speeds.filter { $0.timestamp >= start && $0.timestamp < boundary }
-                + ch.speedHistory.filter { $0.timestamp >= start }
+            let combined = archive.speeds.filter { $0.timestamp < boundary } + ch.speedHistory
+            let samples = combined.filter { $0.timestamp >= start }
+            let anchor = combined.last(where: { $0.timestamp < start })
+                ?? archive.leadingSpeed.flatMap { $0.timestamp < start ? $0 : nil }
+            return (samples, anchor)
         }
         let boundary = ch.history.first?.timestamp ?? .distantFuture
         var result = [ChartPoint]()
         result.reserveCapacity(archive.probes.count + ch.history.count)
-        func append(_ sample: ProbeSample) {
-            let value: Double?
-            switch metric {
-            case .score: value = Double(sample.score)
-            case .ping: value = sample.avgPingMs
-            case .jitter: value = sample.jitterMs
-            case .loss: value = sample.avgPingMs == nil && sample.httpOK ? nil : sample.packetLossPct
-            case .speed: return
-            }
-            if let value = value {
-                result.append(ChartPoint(id: sample.id, timestamp: sample.timestamp, value: value))
+        var anchor: ChartPoint?
+        for sample in archive.probes where sample.timestamp < boundary {
+            guard let value = extractValue(sample) else { continue }
+            let pt = ChartPoint(id: sample.id, timestamp: sample.timestamp, value: value)
+            if sample.timestamp >= start {
+                result.append(pt)
+            } else {
+                anchor = pt
             }
         }
-        for sample in archive.probes where sample.timestamp >= start && sample.timestamp < boundary { append(sample) }
-        for sample in ch.history where sample.timestamp >= start { append(sample) }
-        return result
+        for sample in ch.history {
+            guard let value = extractValue(sample) else { continue }
+            let pt = ChartPoint(id: sample.id, timestamp: sample.timestamp, value: value)
+            if sample.timestamp >= start {
+                result.append(pt)
+            } else {
+                anchor = pt
+            }
+        }
+        if anchor == nil, let lead = archive.leadingProbe, lead.timestamp < start, let value = extractValue(lead) {
+            anchor = ChartPoint(id: lead.id, timestamp: lead.timestamp, value: value)
+        }
+        return (result, anchor)
     }
 
     private var unit: String {
@@ -144,9 +164,21 @@ struct ChannelPlot: View {
     var body: some View {
         let now = Date()
         let cutoff = now.addingTimeInterval(-Double(period))
-        let samples = points(since: cutoff)
+        let data = series(since: cutoff)
+        let samples = data.samples
         let interval = metric == .speed ? engine.settings.speedtestIntervalSec : engine.settings.pingIntervalSec
         let state = engine.speedStates[ch.historyID] ?? SpeedTestState()
+        let freshSpeed = metric == .speed ? ch.freshSpeed(at: now, settings: engine.settings) : nil
+        let carryForward: ChartPoint? = {
+            guard metric == .speed, samples.isEmpty, let freshMbps = freshSpeed else { return nil }
+            if let anchor = data.anchor { return anchor }
+            if let lastAt = ch.lastSpeedTestAt, lastAt < cutoff {
+                return ChartPoint(timestamp: lastAt, value: freshMbps)
+            }
+            return nil
+        }()
+        let lastTestedDate = ch.lastSpeedTestAt ?? archive.speeds.last?.timestamp ?? archive.leadingSpeed?.timestamp
+
         VStack(spacing: 6) {
             HStack(spacing: 5) {
                 Picker("", selection: $period) {
@@ -163,38 +195,28 @@ struct ChannelPlot: View {
                 fallbackColor: HealthColor.swiftUIColor(score: ch.score, status: ch.status),
                 fixedBounds: metric == .score ? (0, 100) : nil, l10n: l, fractional: metric == .jitter,
                 emptyLabel: metric == .speed ? l.t("No speed tests in this period", "За цей час немає тестів швидкості") : nil,
-                period: period, end: now, sampleInterval: Double(interval))
+                period: period, end: now, sampleInterval: Double(interval),
+                leadingAnchor: data.anchor,
+                carryForwardReference: carryForward,
+                liveRelativeTime: engine.panelVisible)
                 .id(metric.rawValue + String(period))
-            if metric == .speed {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text(state.label(l))
-                            if let next = state.scheduledDate {
-                                if state.error != nil { Text(l.t("Next", "Далі")) }
-                                Text(next.formatted(date: .omitted, time: .standard))
-                            }
-                        }
-                        if let error = state.error, state.phase != .failed(error), state.phase != .running {
-                            Text(SpeedTestState(phase: .failed(error)).label(l)).foregroundColor(.orange)
-                        }
-                        if let attempt = state.lastAttempt {
-                            HStack { Text(l.t("Last attempt", "Остання спроба")); ElapsedAttemptTime(date: attempt, l: l, engine: engine) }
-                        }
+
+            HStack(spacing: 6) {
+                if metric == .speed {
+                    SpeedFooterStatus(state: state, lastTested: lastTestedDate, l: l, engine: engine)
+                    Spacer(minLength: 4)
+                    Button(l.t("Test now", "Перевірити")) { engine.testSpeed(ch) }
+                        .controlSize(.mini)
+                        .disabled(engine.isRunningSpeedtest || engine.isSwitching)
+                } else {
+                    if ch.icmpUnavailable {
+                        Text(l.t("ICMP unavailable", "ICMP недоступний"))
+                            .foregroundColor(.secondary)
                     }
                     Spacer()
-                    Button(l.t("Test now", "Перевірити")) { engine.testSpeed(ch) }
-                        .controlSize(.small).disabled(engine.isRunningSpeedtest || engine.isSwitching)
                 }
             }
-            HStack {
-                if ch.icmpUnavailable { Text(l.t("ICMP unavailable", "ICMP недоступний")) }
-                Spacer()
-                if let date = ch.lastSpeedTestAt ?? archive.speeds.last?.timestamp {
-                    Text(l.t("Speed tested", "Тест швидкості"))
-                    Text(date, style: .time)
-                }
-            }.foregroundColor(.secondary)
+            .frame(height: 22)
         }
         .font(.system(size: 10.5))
         .task(id: "\(period)-\(Int(now.timeIntervalSince1970 / 300))") {
@@ -202,14 +224,98 @@ struct ChannelPlot: View {
             let since = (loadedSince ?? .distantFuture) <= cutoff ? max(cutoff, refreshedAt ?? cutoff) : cutoff
             let result = await engine.past(ch.historyID, since: since)
             guard !Task.isCancelled else { return }
+            let carriedProbe = archive.probes.last(where: { $0.timestamp < cutoff }) ?? archive.leadingProbe
+            let carriedSpeed = archive.speeds.last(where: { $0.timestamp < cutoff }) ?? archive.leadingSpeed
+            let nextLeadingProbe = (result.leadingProbe?.timestamp ?? .distantPast) > (carriedProbe?.timestamp ?? .distantPast)
+                ? result.leadingProbe : carriedProbe
+            let nextLeadingSpeed = (result.leadingSpeed?.timestamp ?? .distantPast) > (carriedSpeed?.timestamp ?? .distantPast)
+                ? result.leadingSpeed : carriedSpeed
             archive = PlotHistory(
                 probes: archive.probes.filter { $0.timestamp >= cutoff && $0.timestamp < since } + result.probes,
-                speeds: archive.speeds.filter { $0.timestamp >= cutoff && $0.timestamp < since } + result.speeds)
+                speeds: archive.speeds.filter { $0.timestamp >= cutoff && $0.timestamp < since } + result.speeds,
+                leadingProbe: nextLeadingProbe,
+                leadingSpeed: nextLeadingSpeed)
             loadedSince = cutoff
             refreshedAt = now
         }
         .onChange(of: metric) { selection in
             Diagnostics.shared.log("chart \(selection.rawValue) points \(samples.count)")
         }
+    }
+}
+
+private struct SpeedFooterStatus: View {
+    let state: SpeedTestState
+    let lastTested: Date?
+    let l: L10n
+    @ObservedObject var engine: FailoverEngine
+
+    var body: some View {
+        Group {
+            if engine.panelVisible {
+                TimelineView(.periodic(from: Date(), by: 1)) { context in
+                    content(now: context.date)
+                }
+            } else {
+                content(now: Date())
+            }
+        }
+    }
+
+    private func content(now: Date) -> some View {
+        let info = statusText(now: now)
+        return Text(info.text)
+            .foregroundColor(info.color)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .help(tooltipText)
+    }
+
+    private func statusText(now: Date) -> (text: String, color: Color) {
+        switch state.phase {
+        case .running:
+            return (state.label(l), .secondary)
+        case .failed:
+            var parts = [state.label(l)]
+            if let next = state.scheduledDate, next > now {
+                parts.append(l.t("Next", "Далі") + " " + RelativeTime.formatUntil(next, now: now, l10n: l))
+            } else if let attempt = state.lastAttempt {
+                parts.append(RelativeTime.formatAgo(since: attempt, now: now, l10n: l))
+            }
+            return (parts.joined(separator: " · "), .orange)
+        case .scheduled:
+            if let tested = lastTested, let next = state.scheduledDate {
+                let text = l.t("Tested", "Тест") + " " + RelativeTime.formatAgo(since: tested, now: now, l10n: l)
+                    + " · " + l.t("Next", "Далі") + " " + RelativeTime.formatUntil(next, now: now, l10n: l)
+                return (text, .secondary)
+            }
+            if let next = state.scheduledDate {
+                return (l.t("Next test", "Наступний тест") + " " + RelativeTime.formatUntil(next, now: now, l10n: l), .secondary)
+            }
+            return (state.label(l), .secondary)
+        default:
+            var text = state.label(l)
+            if let tested = lastTested {
+                text += " · " + RelativeTime.formatAgo(since: tested, now: now, l10n: l)
+            }
+            return (text, state.error != nil ? .orange : .secondary)
+        }
+    }
+
+    private var tooltipText: String {
+        var lines = [state.label(l)]
+        if let err = state.error, state.phase != .failed(err), state.phase != .running {
+            lines.append(SpeedTestState(phase: .failed(err)).label(l))
+        }
+        if let tested = lastTested {
+            lines.append(l.t("Speed tested", "Тест швидкості") + ": " + tested.formatted(date: .abbreviated, time: .standard))
+        }
+        if let attempt = state.lastAttempt {
+            lines.append(l.t("Last attempt", "Остання спроба") + ": " + attempt.formatted(date: .abbreviated, time: .standard))
+        }
+        if let next = state.scheduledDate {
+            lines.append(l.t("Next test", "Наступний тест") + ": " + next.formatted(date: .omitted, time: .standard))
+        }
+        return lines.joined(separator: "\n")
     }
 }

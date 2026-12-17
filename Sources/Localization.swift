@@ -296,4 +296,17 @@ public struct L10n {
             t("Mobile data is crawling (~0.2 Mbps) during a blackout: try switching the phone from 4G/LTE to 3G or selecting another carrier in national roaming.", "Під час блекауту мобільний інтернет ледве вантажить (0.2 Мбіт/с): на смартфоні спробуй тимчасово перемкнути мережу з 4G/LTE на 3G або обрати іншого оператора в нацроумінгу.")
         ]
     }
+
+    // MARK: - Route Diagnostics
+    public var routeDiagTitle: String { t("Route Diagnostics", "Діагностика маршруту") }
+    public var routeDiagToggle: String { t("Route diagnostics (Hop trace)", "Діагностика маршруту (хопи)") }
+    public var routeDiagToggleDesc: String {
+        t("Adds a manual hop-by-hop check button in the header. Zero background or battery impact.", "Додає кнопку ручної перевірки хопів у шапку. Не впливає на батарею та роботу у фоні.")
+    }
+    public var routeDiagTraceButton: String { t("Trace", "Перевірити") }
+    public var routeDiagStopButton: String { t("Stop", "Зупинити") }
+    public var routeDiagIcmpLimit: String { t("ICMP limit", "Ліміт ICMP") }
+    public var routeDiagIcmpLimitHelp: String {
+        t("This intermediate router rate-limits pings, while downstream hops respond normally.", "Цей проміжний роутер обмежує відповіді на ping, але далі маршрут працює нормально.")
+    }
 }

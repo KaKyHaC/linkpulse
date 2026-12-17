@@ -73,6 +73,9 @@ public struct SparklineView: View {
     let average: Double
     let fractional: Bool
     let emptyLabel: String?
+    let leadingBoundaryValue: Double?
+    let carryForwardReference: ChartPoint?
+    let liveRelativeTime: Bool
 
     @State private var hoverX: CGFloat?
 
@@ -90,7 +93,10 @@ public struct SparklineView: View {
         fallbackColor: Color = .green,
         fixedBounds: (min: Double, max: Double)? = nil,
         l10n: L10n = L10n(lang: .en), fractional: Bool = false, emptyLabel: String? = nil,
-        period: Int = 900, end: Date = Date(), sampleInterval: TimeInterval = 5
+        period: Int = 900, end: Date = Date(), sampleInterval: TimeInterval = 5,
+        leadingAnchor: ChartPoint? = nil,
+        carryForwardReference: ChartPoint? = nil,
+        liveRelativeTime: Bool = false
     ) {
         let range = ChartWindow(end: end, seconds: [300, 900, 3600, 86400].contains(period) ? period : 900)
         self.window = range
@@ -111,7 +117,30 @@ public struct SparklineView: View {
         self.points = Self.reducePoints(valid, window: range)
         // After compression adjacent extrema can be almost two time bins apart.
         let resolution = valid.count > 360 ? Double(range.seconds) * 2 / 179 : 0
-        self.gap = max(resolution, max(30, sampleInterval * 3))
+        let effectiveGap = max(resolution, max(30, sampleInterval * 3))
+        self.gap = effectiveGap
+        let anchorGap = isSpeedUnit ? max(effectiveGap, 900) : effectiveGap
+        if let first = self.points.first,
+           first.timestamp > start,
+           let anchor = leadingAnchor,
+           Self.valid(anchor),
+           anchor.timestamp < start,
+           first.timestamp.timeIntervalSince(anchor.timestamp) <= anchorGap {
+            let totalSpan = first.timestamp.timeIntervalSince(anchor.timestamp)
+            let ratio = start.timeIntervalSince(anchor.timestamp) / totalSpan
+            self.leadingBoundaryValue = anchor.value + (first.value - anchor.value) * ratio
+        } else {
+            self.leadingBoundaryValue = nil
+        }
+        if self.points.isEmpty,
+           let ref = carryForwardReference,
+           Self.valid(ref),
+           ref.timestamp < start {
+            self.carryForwardReference = ref
+        } else {
+            self.carryForwardReference = nil
+        }
+        self.liveRelativeTime = liveRelativeTime
         self.fractional = fractional
         self.emptyLabel = emptyLabel
         self.isLowerBetter = isLowerBetter
@@ -154,102 +183,10 @@ public struct SparklineView: View {
         let values = points.map { $0.value }
         let minVal = values.min() ?? 0
         let maxVal = values.max() ?? 1
-        let avgVal = average
 
         VStack(alignment: .leading, spacing: 5) {
-            GeometryReader { geo in
-                let scaleWidth: CGFloat = 34
-                let plotWidth = max(10, geo.size.width - scaleWidth - 4)
-                let plotSize = CGSize(width: plotWidth, height: geo.size.height)
-                let minBound = fixedBounds?.min ?? minVal
-                let maxBound = fixedBounds?.max ?? max(maxVal, minVal + 1.0)
-                let midBound = (minBound + maxBound) / 2.0
-                let coords = normalizedPoints(in: plotSize, minV: minBound, maxV: maxBound)
-
-                if !coords.isEmpty {
-                    HStack(spacing: 4) {
-                        ZStack(alignment: .topLeading) {
-                            gridLines(in: plotSize)
-
-                            if coords.count > 1 {
-                                let avgY = yPosition(for: avgVal, height: plotSize.height, minV: minBound, maxV: maxBound)
-                                Path { p in
-                                    for i in coords.indices {
-                                        let point = CGPoint(x: coords[i].x, y: avgY)
-                                        if startsSegment(i) { p.move(to: point) }
-                                        else { p.addLine(to: point) }
-                                    }
-                                }
-                                .stroke(
-                                    Color.secondary.opacity(0.45),
-                                    style: StrokeStyle(lineWidth: 1, dash: [3, 3])
-                                )
-
-                                trace(coords, baseline: plotSize.height)
-                                    .fill(areaGradient)
-
-                                trace(coords)
-                                    .stroke(
-                                        curveGradient,
-                                        style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
-                                    )
-
-                            }
-                            markers(coords).fill(fallbackColor)
-
-                            if let hx = hoverX,
-                               let hovered = nearestPoint(forX: hx, coords: coords) {
-                                Path { p in
-                                    p.move(to: CGPoint(x: hovered.coord.x, y: 0))
-                                    p.addLine(to: CGPoint(x: hovered.coord.x, y: plotSize.height))
-                                }
-                                .stroke(Color.primary.opacity(0.35), lineWidth: 1)
-
-                                Circle()
-                                    .fill(Color.white)
-                                    .frame(width: 7, height: 7)
-                                    .overlay(Circle().stroke(fallbackColor, lineWidth: 2))
-                                    .position(hovered.coord)
-
-                                hoverBadge(for: hovered.sample, atX: hovered.coord.x, maxWidth: plotSize.width)
-                            } else if let last = coords.last {
-                                Circle()
-                                    .fill(fallbackColor)
-                                    .frame(width: 6, height: 6)
-                                    .position(last)
-                            }
-
-                            HoverTrackingOverlay { x in
-                                hoverX = x
-                            }
-                        }
-                        .frame(width: plotSize.width, height: plotSize.height)
-
-                        // Right-aligned Y-axis scale labels
-                        VStack(alignment: .trailing) {
-                            Text(formatScale(maxBound))
-                            Spacer()
-                            Text(formatScale(midBound))
-                            Spacer()
-                            Text(formatScale(minBound))
-                        }
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundColor(.secondary.opacity(0.85))
-                        .frame(width: scaleWidth, height: plotSize.height)
-                    }
-                } else {
-                    gridLines(in: plotSize)
-                    HStack {
-                        Spacer()
-                        Text(emptyLabel ?? l10n.collectingSamples)
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                        Spacer()
-                    }
-                    .frame(maxHeight: .infinity)
-                }
-            }
-            .frame(height: 76)
+            plotArea(values: values)
+                .frame(height: 76)
 
             GeometryReader { geo in
                 let width = max(10, geo.size.width - 38)
@@ -262,22 +199,194 @@ public struct SparklineView: View {
                 }
             }.frame(height: 12)
 
-            if points.count == 1, let point = points.first {
-                Text(formatWithUnit(point.value) + " · " + Self.timeFormatter.string(from: point.timestamp))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-            } else if points.count >= 2 {
+            statsRow(minVal: minVal, maxVal: maxVal, avgVal: average)
+                .frame(height: 15, alignment: .leading)
+        }
+    }
+
+    private func plotArea(values: [Double]) -> some View {
+        let boundValues = values + (leadingBoundaryValue.map { [$0] } ?? [])
+        let boundMinVal = boundValues.min() ?? 0
+        let boundMaxVal = boundValues.max() ?? 1
+        return GeometryReader { geo in
+            let scaleWidth: CGFloat = 34
+            let plotWidth = max(10, geo.size.width - scaleWidth - 4)
+            let plotSize = CGSize(width: plotWidth, height: geo.size.height)
+            let minBound = fixedBounds?.min ?? boundMinVal
+            let maxBound = fixedBounds?.max ?? max(boundMaxVal, boundMinVal + 1.0)
+            let coords = normalizedPoints(in: plotSize, minV: minBound, maxV: maxBound)
+
+            if !coords.isEmpty {
+                populatedPlot(
+                    coords: coords,
+                    plotSize: plotSize,
+                    scaleWidth: scaleWidth,
+                    minBound: minBound,
+                    maxBound: maxBound
+                )
+            } else if let ref = carryForwardReference {
+                carryForwardPlot(ref: ref, plotSize: plotSize, scaleWidth: scaleWidth)
+            } else {
+                gridLines(in: plotSize)
                 HStack {
-                    Text("\(l10n.chartMin): \(formatWithUnit(minVal))")
                     Spacer()
-                    Text("┄ \(l10n.chartAvg): \(formatWithUnit(avgVal))")
-                        .help(l10n.t("Dashed line shows the average", "Пунктирна лінія показує середнє значення"))
+                    Text(emptyLabel ?? l10n.collectingSamples)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
                     Spacer()
-                    Text("\(l10n.chartMax): \(formatWithUnit(maxVal))")
                 }
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundColor(.secondary)
+                .frame(maxHeight: .infinity)
             }
         }
+    }
+
+    private func populatedPlot(
+        coords: [CGPoint],
+        plotSize: CGSize,
+        scaleWidth: CGFloat,
+        minBound: Double,
+        maxBound: Double
+    ) -> some View {
+        let midBound = (minBound + maxBound) / 2.0
+        let leadingCoord: CGPoint? = leadingBoundaryValue.map {
+            CGPoint(x: 0, y: yPosition(for: $0, height: plotSize.height, minV: minBound, maxV: maxBound))
+        }
+        return HStack(spacing: 4) {
+            ZStack(alignment: .topLeading) {
+                gridLines(in: plotSize)
+
+                if coords.count > 1 {
+                    let avgY = yPosition(for: average, height: plotSize.height, minV: minBound, maxV: maxBound)
+                    Path { p in
+                        for i in coords.indices {
+                            let point = CGPoint(x: coords[i].x, y: avgY)
+                            if startsSegment(i) { p.move(to: point) }
+                            else { p.addLine(to: point) }
+                        }
+                    }
+                    .stroke(
+                        Color.secondary.opacity(0.45),
+                        style: StrokeStyle(lineWidth: 1, dash: [3, 3])
+                    )
+                }
+
+                if coords.count > 1 || leadingCoord != nil {
+                    trace(coords, leading: leadingCoord, baseline: plotSize.height)
+                        .fill(areaGradient)
+
+                    trace(coords, leading: leadingCoord)
+                        .stroke(
+                            curveGradient,
+                            style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+                        )
+                }
+                markers(coords).fill(fallbackColor)
+
+                if let hx = hoverX,
+                   let hovered = nearestPoint(forX: hx, coords: coords) {
+                    Path { p in
+                        p.move(to: CGPoint(x: hovered.coord.x, y: 0))
+                        p.addLine(to: CGPoint(x: hovered.coord.x, y: plotSize.height))
+                    }
+                    .stroke(Color.primary.opacity(0.35), lineWidth: 1)
+
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 7, height: 7)
+                        .overlay(Circle().stroke(fallbackColor, lineWidth: 2))
+                        .position(hovered.coord)
+
+                    hoverBadge(for: hovered.sample, atX: hovered.coord.x, maxWidth: plotSize.width)
+                } else if let last = coords.last {
+                    Circle()
+                        .fill(fallbackColor)
+                        .frame(width: 6, height: 6)
+                        .position(last)
+                }
+
+                HoverTrackingOverlay { x in
+                    hoverX = x
+                }
+            }
+            .frame(width: plotSize.width, height: plotSize.height)
+
+            yScaleLabels(minBound: minBound, midBound: midBound, maxBound: maxBound, scaleWidth: scaleWidth, height: plotSize.height)
+        }
+    }
+
+    private func carryForwardPlot(ref: ChartPoint, plotSize: CGSize, scaleWidth: CGFloat) -> some View {
+        let refMinBound = fixedBounds?.min ?? ref.value
+        let refMaxBound = fixedBounds?.max ?? max(ref.value + 1.0, refMinBound + 1.0)
+        let refMidBound = (refMinBound + refMaxBound) / 2.0
+        let refY = yPosition(for: ref.value, height: plotSize.height, minV: refMinBound, maxV: refMaxBound)
+        return HStack(spacing: 4) {
+            ZStack(alignment: .topLeading) {
+                gridLines(in: plotSize)
+                Path { p in
+                    p.move(to: CGPoint(x: 0, y: refY))
+                    p.addLine(to: CGPoint(x: plotSize.width, y: refY))
+                }
+                .stroke(
+                    fallbackColor.opacity(0.65),
+                    style: StrokeStyle(lineWidth: 1.5, dash: [4, 4])
+                )
+            }
+            .frame(width: plotSize.width, height: plotSize.height)
+
+            yScaleLabels(minBound: refMinBound, midBound: refMidBound, maxBound: refMaxBound, scaleWidth: scaleWidth, height: plotSize.height)
+        }
+    }
+
+    private func yScaleLabels(minBound: Double, midBound: Double, maxBound: Double, scaleWidth: CGFloat, height: CGFloat) -> some View {
+        VStack(alignment: .trailing) {
+            Text(formatScale(maxBound))
+            Spacer()
+            Text(formatScale(midBound))
+            Spacer()
+            Text(formatScale(minBound))
+        }
+        .font(.system(size: 9, weight: .medium, design: .monospaced))
+        .foregroundColor(.secondary.opacity(0.85))
+        .frame(width: scaleWidth, height: height)
+    }
+
+    @ViewBuilder
+    private func statsRow(minVal: Double, maxVal: Double, avgVal: Double) -> some View {
+        if points.count == 1, let point = points.first {
+            singleSampleSummary(point, secondary: false)
+        } else if points.count >= 2 {
+            HStack {
+                Text("\(l10n.chartMin): \(formatWithUnit(minVal))")
+                Spacer()
+                Text("┄ \(l10n.chartAvg): \(formatWithUnit(avgVal))")
+                    .help(l10n.t("Dashed line shows the average", "Пунктирна лінія показує середнє значення"))
+                Spacer()
+                Text("\(l10n.chartMax): \(formatWithUnit(maxVal))")
+            }
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .foregroundColor(.secondary)
+        } else if let ref = carryForwardReference {
+            singleSampleSummary(ref, secondary: true)
+        } else {
+            Color.clear
+        }
+    }
+
+    @ViewBuilder
+    private func singleSampleSummary(_ sample: ChartPoint, secondary: Bool) -> some View {
+        let exact = Self.timeFormatter.string(from: sample.timestamp)
+        Group {
+            if liveRelativeTime {
+                TimelineView(.periodic(from: Date(), by: 1)) { context in
+                    Text(formatWithUnit(sample.value) + " · " + RelativeTime.formatAgo(since: sample.timestamp, now: context.date, l10n: l10n))
+                }
+            } else {
+                Text(formatWithUnit(sample.value) + " · " + RelativeTime.formatAgo(since: sample.timestamp, now: window.end, l10n: l10n))
+            }
+        }
+        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+        .foregroundColor(secondary ? .secondary : .primary)
+        .help(exact)
     }
 
     private var curveGradient: LinearGradient {
@@ -374,13 +483,19 @@ public struct SparklineView: View {
         return 2 * left * right / (left + right)
     }
 
-    private func trace(_ coords: [CGPoint], baseline: CGFloat? = nil) -> Path {
+    private func trace(_ coords: [CGPoint], leading: CGPoint? = nil, baseline: CGFloat? = nil) -> Path {
         var path = Path()
-        var first = 0
+        var firstX: CGFloat = 0
         for i in coords.indices {
             if startsSegment(i) {
-                first = i
-                path.move(to: coords[i])
+                if i == 0, let lead = leading {
+                    firstX = lead.x
+                    path.move(to: lead)
+                    path.addLine(to: coords[0])
+                } else {
+                    firstX = coords[i].x
+                    path.move(to: coords[i])
+                }
             } else if isSpeedUnit || coords[i].x <= coords[i - 1].x {
                 path.addLine(to: coords[i])
             } else {
@@ -392,7 +507,7 @@ public struct SparklineView: View {
             }
             if let y = baseline, i == coords.count - 1 || startsSegment(i + 1) {
                 path.addLine(to: CGPoint(x: coords[i].x, y: y))
-                path.addLine(to: CGPoint(x: coords[first].x, y: y))
+                path.addLine(to: CGPoint(x: firstX, y: y))
                 path.closeSubpath()
             }
         }

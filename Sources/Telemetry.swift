@@ -5,6 +5,8 @@ import CryptoKit
 struct PlotHistory {
     var probes: [ProbeSample] = []
     var speeds: [ChartPoint] = []
+    var leadingProbe: ProbeSample? = nil
+    var leadingSpeed: ChartPoint? = nil
 }
 
 extension NetworkChannel {
@@ -107,9 +109,13 @@ final class TelemetryStore {
                 guard self.open(), sqlite3_prepare_v2(self.db,
                     "SELECT stamp,payload,speed FROM samples WHERE link=? AND stamp BETWEEN ? AND ? ORDER BY stamp",
                     -1, &statement, nil) == SQLITE_OK else { return }
-                sqlite3_bind_text(statement, 1, key, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-                sqlite3_bind_double(statement, 2, max(since.timeIntervalSince1970, Date().timeIntervalSince1970 - 86400))
-                sqlite3_bind_double(statement, 3, Date().timeIntervalSince1970)
+                let nowEpoch = Date().timeIntervalSince1970
+                let floor24h = nowEpoch - 86400
+                let queryStart = max(since.timeIntervalSince1970, floor24h)
+                let copy = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                sqlite3_bind_text(statement, 1, key, -1, copy)
+                sqlite3_bind_double(statement, 2, queryStart)
+                sqlite3_bind_double(statement, 3, nowEpoch)
                 let decoder = JSONDecoder()
                 while sqlite3_step(statement) == SQLITE_ROW {
                     let date = Date(timeIntervalSince1970: sqlite3_column_double(statement, 0))
@@ -120,6 +126,41 @@ final class TelemetryStore {
                         history.probes.append(sample)
                     } else if let value = Metric.valid(sqlite3_column_double(statement, 2)), value > 0 {
                         history.speeds.append(ChartPoint(timestamp: date, value: value))
+                    }
+                }
+                if queryStart > floor24h {
+                    var leadProbeStmt: OpaquePointer?
+                    defer { sqlite3_finalize(leadProbeStmt) }
+                    if sqlite3_prepare_v2(self.db,
+                        "SELECT stamp,payload FROM samples WHERE link=? AND payload IS NOT NULL AND stamp >= ? AND stamp < ? ORDER BY stamp DESC LIMIT 1",
+                        -1, &leadProbeStmt, nil) == SQLITE_OK {
+                        sqlite3_bind_text(leadProbeStmt, 1, key, -1, copy)
+                        sqlite3_bind_double(leadProbeStmt, 2, floor24h)
+                        sqlite3_bind_double(leadProbeStmt, 3, queryStart)
+                        if sqlite3_step(leadProbeStmt) == SQLITE_ROW, let bytes = sqlite3_column_blob(leadProbeStmt, 1) {
+                            let date = Date(timeIntervalSince1970: sqlite3_column_double(leadProbeStmt, 0))
+                            let size = Int(sqlite3_column_bytes(leadProbeStmt, 1))
+                            if size <= 4096,
+                               let sample = try? decoder.decode(ProbeSample.self, from: Data(bytes: bytes, count: size)),
+                               sample.timestamp == date || abs(sample.timestamp.timeIntervalSince(date)) < 0.001 {
+                                history.leadingProbe = sample
+                            }
+                        }
+                    }
+
+                    var leadSpeedStmt: OpaquePointer?
+                    defer { sqlite3_finalize(leadSpeedStmt) }
+                    if sqlite3_prepare_v2(self.db,
+                        "SELECT stamp,speed FROM samples WHERE link=? AND speed IS NOT NULL AND stamp >= ? AND stamp < ? ORDER BY stamp DESC LIMIT 1",
+                        -1, &leadSpeedStmt, nil) == SQLITE_OK {
+                        sqlite3_bind_text(leadSpeedStmt, 1, key, -1, copy)
+                        sqlite3_bind_double(leadSpeedStmt, 2, floor24h)
+                        sqlite3_bind_double(leadSpeedStmt, 3, queryStart)
+                        if sqlite3_step(leadSpeedStmt) == SQLITE_ROW,
+                           let value = Metric.valid(sqlite3_column_double(leadSpeedStmt, 1)), value > 0 {
+                            let date = Date(timeIntervalSince1970: sqlite3_column_double(leadSpeedStmt, 0))
+                            history.leadingSpeed = ChartPoint(timestamp: date, value: value)
+                        }
                     }
                 }
             }

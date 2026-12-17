@@ -12,6 +12,46 @@ enum ElapsedTime {
     }
 }
 
+enum RelativeTime {
+    static func formatAgo(since: Date, now: Date, l10n: L10n) -> String {
+        let elapsed = now.timeIntervalSince(since)
+        guard elapsed.isFinite, elapsed < Double(Int.max / 2) else { return "—" }
+        let seconds = Int(max(0, elapsed))
+        if seconds < 60 {
+            return l10n.t("\(seconds)s ago", "\(seconds)с тому")
+        }
+        if seconds < 3600 {
+            let m = seconds / 60
+            return l10n.t("\(m)m ago", "\(m) хв тому")
+        }
+        let h = seconds / 3600
+        let m = (seconds % 3600) / 60
+        if m == 0 {
+            return l10n.t("\(h)h ago", "\(h) год тому")
+        }
+        return l10n.t("\(h)h \(m)m ago", "\(h) год \(m) хв тому")
+    }
+
+    static func formatUntil(_ target: Date, now: Date, l10n: L10n) -> String {
+        let remaining = target.timeIntervalSince(now)
+        guard remaining.isFinite, remaining < Double(Int.max / 2) else { return "—" }
+        let seconds = Int(max(0, remaining))
+        if seconds < 60 {
+            return l10n.t("in \(seconds)s", "через \(seconds)с")
+        }
+        if seconds < 3600 {
+            let m = seconds / 60
+            return l10n.t("in \(m)m", "через \(m) хв")
+        }
+        let h = seconds / 3600
+        let m = (seconds % 3600) / 60
+        if m == 0 {
+            return l10n.t("in \(h)h", "через \(h) год")
+        }
+        return l10n.t("in \(h)h \(m)m", "через \(h) год \(m) хв")
+    }
+}
+
 public enum ChannelKind: String, Codable, Equatable {
     case wifi
     case iphoneUSB
@@ -257,6 +297,7 @@ public struct LinkPolicy: Codable, Equatable {
 
 public struct AppSettings: Codable, Equatable {
     public var saveHistory = true
+    public var enableRouteDiagnostics = false
     public var menuMetric: MenuMetric = .automatic
     public var routingPolicy: RoutingPolicy = .preferHome
     public var links: [String: LinkPolicy] = [:]
@@ -328,6 +369,7 @@ public struct AppSettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings.default
         saveHistory = try c.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? true
+        enableRouteDiagnostics = try c.decodeIfPresent(Bool.self, forKey: .enableRouteDiagnostics) ?? false
         menuMetric = try c.decodeIfPresent(MenuMetric.self, forKey: .menuMetric) ?? .automatic
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .preferHome
         links = try c.decodeIfPresent([String: LinkPolicy].self, forKey: .links) ?? [:]

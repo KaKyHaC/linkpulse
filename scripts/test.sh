@@ -29,6 +29,7 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   "$ROOT_DIR/Sources/ShellRunner.swift" \
   "$ROOT_DIR/Sources/NetworkDiscovery.swift" \
   "$ROOT_DIR/Sources/InterfaceProber.swift" \
+  "$ROOT_DIR/Sources/RouteTracer.swift" \
   "$ROOT_DIR/Sources/RouteSwitcher.swift" \
   "$ROOT_DIR/Sources/NotificationManager.swift" \
   "$ROOT_DIR/Sources/FailoverEngine.swift" \
