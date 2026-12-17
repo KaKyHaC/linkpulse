@@ -6,7 +6,7 @@ public enum PopoverTab {
     case settings
 }
 
-private enum ChartMetric: String, CaseIterable, Identifiable {
+enum ChartMetric: String, CaseIterable, Identifiable {
     case score
     case ping
     case speed
@@ -64,6 +64,7 @@ public struct PopoverView: View {
 
     @State private var tab: PopoverTab
     @State private var chartMetric: ChartMetric = .score
+    @State private var scoreDetails = false
     @State private var renamingInterface: String?
     @State private var renameDraft: String = ""
 
@@ -103,6 +104,9 @@ public struct PopoverView: View {
         VStack(spacing: 10) {
             headerBar(l)
             readiness(l)
+            if let confirmed = engine.previousCrash {
+                IncidentBanner(engine: engine, confirmed: confirmed, l: l)
+            }
 
             if !engine.isAuthorized {
                 authorizationBanner(l)
@@ -302,33 +306,6 @@ public struct PopoverView: View {
 
     private func heroCard(_ ch: NetworkChannel, l: L10n) -> some View {
         let color = HealthColor.swiftUIColor(score: ch.score, status: ch.status)
-        let chartPoints: [ChartPoint] = chartMetric == .speed ? ch.speedHistory : ch.history.compactMap { sample in
-            switch chartMetric {
-            case .score:
-                return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: Double(sample.score))
-            case .ping:
-                guard let v = sample.avgPingMs else { return nil }
-                return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: v)
-            case .speed:
-                return nil
-            case .loss:
-                guard sample.avgPingMs != nil || !sample.httpOK else { return nil }
-                return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: sample.packetLossPct)
-            case .jitter:
-                guard let jitter = sample.jitterMs else { return nil }
-                return ChartPoint(id: sample.id, timestamp: sample.timestamp, value: jitter)
-            }
-        }
-        let chartUnit: String = {
-            switch chartMetric {
-            case .score: return ""
-            case .ping: return l.unitMs
-            case .speed: return l.unitMbps
-            case .loss: return "%"
-            case .jitter: return l.unitMs
-            }
-        }()
-
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
                 ZStack {
@@ -391,13 +368,17 @@ public struct PopoverView: View {
                         Text("\(ch.score)")
                             .font(.system(size: 17, weight: .bold, design: .rounded))
                             .foregroundColor(color)
-                        Text(l.scoreWord)
+                        Text(ch.confidence(at: Date(), settings: engine.settings).label(l))
                             .font(.system(size: 9))
                             .foregroundColor(.secondary)
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture { scoreDetails.toggle() }
+                    .help(l.t("Show score details", "Показати складові оцінки"))
                 }
             }
 
+            if scoreDetails { ScoreDetails(ch: ch, settings: engine.settings, l: l) }
             if renamingInterface == ch.interfaceName {
                 renameBar(interfaceName: ch.interfaceName, l: l)
             }
@@ -421,47 +402,18 @@ public struct PopoverView: View {
                 )
                 metricBox(
                     title: l.metricPing,
-                    value: ch.avgPingMs.map { "\(Int($0.rounded())) \(l.unitMs)" } ?? "—",
+                    value: ch.avgPingMs.map { "\(Metric.rounded($0)) \(l.unitMs)" } ?? "—",
                     icon: "timer"
                 )
                 metricBox(
                     title: l.metricLoss,
-                    value: ch.icmpUnavailable ? "—" : "\(Int(ch.packetLossPct.rounded()))%",
+                    value: ch.icmpUnavailable ? "—" : "\(Metric.rounded(ch.packetLossPct))%",
                     icon: "exclamationmark.triangle"
                 )
             }
 
-            HStack {
-                Text(chartPoints.first.map { Self.timeFormatter.string(from: $0.timestamp) } ?? l.graphLabel)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Picker("", selection: $chartMetric) {
-                    ForEach(ChartMetric.allCases) { m in
-                        Text(m.title(l)).tag(m)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 270)
-                .labelsHidden()
-            }
-
-            SparklineView(
-                points: chartPoints,
-                isLowerBetter: [.ping, .loss, .jitter].contains(chartMetric),
-                unitSuffix: chartUnit,
-                isSpeedUnit: chartMetric == .speed,
-                fallbackColor: color,
-                fixedBounds: chartMetric == .score ? (0.0, 100.0) : nil,
-                l10n: l
-            )
-            HStack {
-                if ch.icmpUnavailable { Text(l.t("ICMP unavailable", "ICMP недоступний")) }
-                Spacer()
-                if let date = ch.lastSpeedTestAt {
-                    Text(l.t("Speed tested", "Тест швидкості") + " · " + Self.timeFormatter.string(from: date))
-                }
-            }.font(.system(size: 10)).foregroundColor(.secondary)
+            ChannelPlot(engine: engine, ch: ch, metric: $chartMetric)
+                .id(ch.historyID + String(engine.historyRevision))
         }
         .padding(12)
         .background(Color.primary.opacity(0.06))
@@ -562,7 +514,7 @@ public struct PopoverView: View {
                         }
                     }
 
-                    Text("\(formatSpeed(ch.speedMbps, unit: l.unitMbps))  •  \(ch.avgPingMs.map { "\(Int($0.rounded())) \(l.unitMs)" } ?? "—")  •  \(ch.icmpUnavailable ? "ICMP —" : l.lossSummary(Int(ch.packetLossPct.rounded())))")
+                    Text("\(formatSpeed(ch.speedMbps, unit: l.unitMbps))  •  \(ch.avgPingMs.map { "\(Metric.rounded($0)) \(l.unitMs)" } ?? "—")  •  \(ch.icmpUnavailable ? "ICMP —" : l.lossSummary(Metric.rounded(ch.packetLossPct)))")
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                 }
@@ -706,7 +658,7 @@ public struct PopoverView: View {
 
     private func footerBar(_ l: L10n) -> some View {
         HStack {
-            Text(l.t("Tests today", "Тести сьогодні") + String(format: " · %.1f MiB", Double(engine.testBytes.values.reduce(0,+)) / 1048576))
+            Text(l.t("Tests today", "Тести сьогодні") + String(format: " · %.1f MiB", engine.testBytes.values.reduce(0.0) { $0 + Double($1) } / 1048576))
             Spacer()
             Button(action: onQuitAndRestore) {
                 Label(l.quitAndRestore, systemImage: "power")

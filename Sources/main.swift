@@ -155,7 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         removeEventMonitors()
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self = self, let panel = self.panel, panel.isVisible else { return }
+                guard let self = self, let panel = self.panel, panel.isVisible, panel.attachedSheet == nil else { return }
                 let mouseLoc = NSEvent.mouseLocation
                 if let btnWin = self.statusItem?.button?.window, btnWin.frame.contains(mouseLoc) {
                     return
@@ -166,7 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 {
+            if event.keyCode == 53 && self?.panel?.attachedSheet == nil {
                 Task { @MainActor [weak self] in
                     self?.closePanel()
                 }
@@ -258,7 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let lockSuffix = (engine.mode == .locked) ? " 🔒" : (engine.mode == .paused ? " ⏸" : "")
         let speed = active.speedMbps.map { String(format: $0 < 1 ? "%.1fM" : "%.0fM", $0) }
-        let ping = active.avgPingMs.map { "\(Int($0.rounded()))ms" }
+        let ping = active.avgPingMs.map { "\(Metric.rounded($0))ms" }
         let metric: String
         switch engine.settings.menuMetric {
         case .automatic: metric = speed ?? ping ?? "—"

@@ -181,6 +181,7 @@ public struct SettingsView: View {
                         LoginOption(l: l)
                     }
                     linkOptions(l)
+                    DiagnosticSettings(engine: engine, l: l)
 
                     // Advanced settings
                     VStack(alignment: .leading, spacing: 10) {

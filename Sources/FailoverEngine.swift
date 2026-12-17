@@ -64,6 +64,10 @@ public final class FailoverEngine: ObservableObject {
                 oldValue.links != settings.links || oldValue.manualHomeInterfaces != settings.manualHomeInterfaces {
                 resetStreaks()
             }
+            if oldValue.saveHistory && !settings.saveHistory { clearHistory() }
+            if oldValue.speedtestIntervalSec != settings.speedtestIntervalSec {
+                speedStates = [:]
+            }
             settingsStore.saveSettings(settings)
             applySettingsToChannels()
         }
@@ -105,6 +109,7 @@ public final class FailoverEngine: ObservableObject {
     private var lowPower: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
 
     func setSleeping(_ value: Bool) {
+        Diagnostics.shared.log(value ? "sleep" : "wake")
         sleeping = value
         networkChanged = true
         resetStreaks()
@@ -120,7 +125,33 @@ public final class FailoverEngine: ObservableObject {
     private var monitorTask: Task<Void, Never>?
     private var isCycleInFlight = false
     private var lastHealthProbeAtByIface: [String: Date] = [:]
-    private var lastSpeedtestAtByKey: [String: Date] = [:]
+    @Published private(set) var speedStates: [String: SpeedTestState] = [:]
+    @Published var previousCrash: Bool?
+    @Published private(set) var historyRevision = 0
+    private var archive: TelemetryStore?
+    private var manualIdentity: [String?]?
+
+    func clearHistory() {
+        archive?.clear()
+        historyRevision &+= 1
+        channels = channels.map { item in
+            var ch = item
+            ch.history = []
+            ch.speedHistory = []
+            return ch
+        }
+    }
+
+    func past(_ key: String, since: Date) async -> PlotHistory {
+        guard settings.saveHistory, let store = archive else { return PlotHistory() }
+        return await store.read(key, since: since)
+    }
+
+    func testSpeed(_ channel: NetworkChannel) {
+        guard !isRunningSpeedtest, !isSwitching, !sleeping, !stopped else { return }
+        manualIdentity = channel.identity
+        runSpeedtestNow()
+    }
     private var lastSwitchAttemptFailed: Date?
     private var lastSwitchAt: Date?
     private var emergencyBadStreak: Int = 0
@@ -161,6 +192,10 @@ public final class FailoverEngine: ObservableObject {
 
     public func start() {
         stopped = false
+        archive = TelemetryStore(directory: Diagnostics.directory)
+        Diagnostics.shared.start { [weak self] confirmed in
+            Task { @MainActor in self?.previousCrash = confirmed }
+        }
         refreshUsage()
         notifier.requestAuthorizationIfNeeded()
 
@@ -186,7 +221,7 @@ public final class FailoverEngine: ObservableObject {
                 let start = Date()
                 await self.runProbeCycle(forceSpeedtest: false)
                 let interval = self.emergencyBadStreak == 1 && self.isAuthorized ? 1 : max(2, self.settings.pingIntervalSec)
-                let remaining = max(0.25, Double(interval) - Date().timeIntervalSince(start))
+                let remaining = min(60, max(0.25, Double(interval) - Date().timeIntervalSince(start)))
                 try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
             }
         }
@@ -204,6 +239,7 @@ public final class FailoverEngine: ObservableObject {
     public func shutdownAndRestore() {
         stop()
         switcher.restoreOriginalOrderSync(closing: true)
+        Diagnostics.shared.stop()
     }
 
     public func setMode(_ newMode: FailoverMode, minutes: Int? = nil) {
@@ -211,7 +247,7 @@ public final class FailoverEngine: ObservableObject {
         lockUntil = nil
         resetStreaks()
         mode = newMode
-        if newMode == .locked, let minutes = minutes {
+        if newMode == .locked, let minutes = minutes, (1...1440).contains(minutes) {
             lockUntil = Date().addingTimeInterval(Double(minutes * 60))
             unlockTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(minutes * 60) * 1_000_000_000)
@@ -334,14 +370,15 @@ public final class FailoverEngine: ObservableObject {
             }
         }
 
-        let discovered = await discover()
+        var seen = Set<String>()
+        let discovered = await discover().filter { seen.insert($0.interfaceName).inserted }
 
         guard !stopped, !sleeping, !Task.isCancelled else { return }
         let now = Date()
-        let previousByIface = Dictionary(uniqueKeysWithValues: channels.compactMap { ch -> (String, NetworkChannel)? in
+        let previousByIface = Dictionary(channels.compactMap { ch -> (String, NetworkChannel)? in
             guard discovered.contains(where: { ch.matches($0) }) else { return nil }
             return (ch.interfaceName, ch)
-        })
+        }, uniquingKeysWith: { first, _ in first })
         if previousByIface.count != channels.count ||
             activeChannel?.interfaceName != discovered.first(where: { $0.isPrimaryDefaultRoute })?.interfaceName {
             resetStreaks()
@@ -358,6 +395,10 @@ public final class FailoverEngine: ObservableObject {
         let basePingInterval = TimeInterval(max(2, settings.pingIntervalSec))
         let healthTargets = discovered.filter { item in
             if refreshAll || emergencyBadStreak > 0 || item.isPrimaryDefaultRoute { return true }
+            if let prior = previousByIface[item.interfaceName], let retry = speedStates[prior.historyID],
+               (1...2).contains(retry.failures), let due = retry.next, now >= due, case .failed = retry.phase {
+                return true
+            }
             guard let prev = previousByIface[item.interfaceName],
                   let lastHealth = lastHealthProbeAtByIface[item.interfaceName] else {
                 return true
@@ -404,12 +445,12 @@ public final class FailoverEngine: ObservableObject {
             if let health = healthResults[item.interfaceName] {
                 // A background download may have completed during this health cycle.
                 let recent = channels.first(where: { $0.matches(item) })
-                let pingAvg = health.ping.avgMs
-                let jitter = health.ping.jitterMs
-                let rawLoss = health.ping.packetLossPct
+                let pingAvg = Metric.valid(health.ping.avgMs)
+                let jitter = Metric.valid(health.ping.jitterMs)
+                let rawLoss = Metric.valid(health.ping.packetLossPct, max: 100) ?? 100
                 let loss = Self.windowLoss(raw: rawLoss, history: prev?.history ?? [], now: completedAt)
                 let httpOK = health.httpOK
-                let ttfb = health.ttfbMs
+                let ttfb = Metric.valid(health.ttfbMs)
 
                 let lastSpeedAt = recent?.lastSpeedTestAt
                 let ttl = Double(max(300, settings.speedtestIntervalSec * (item.isPrimaryDefaultRoute ? 2 : 8)))
@@ -480,6 +521,12 @@ public final class FailoverEngine: ObservableObject {
             }
         }
         self.channels = updatedChannels
+        if settings.saveHistory {
+            archive?.append(updatedChannels.compactMap { ch in
+                guard let sample = ch.history.last, sample.timestamp == completedAt else { return nil }
+                return (ch.historyID, completedAt, sample, nil)
+            })
+        }
 
         if let home = updatedChannels.first(where: { $0.isHomeWiFi }) {
             if home.status == .offline {
@@ -548,7 +595,7 @@ public final class FailoverEngine: ObservableObject {
         if manual { return true }
         let policy = settings.links[ch.policyKey] ?? LinkPolicy()
         guard settings.speedtestIntervalSec > 0, policy.automaticTests, ch.httpOK,
-              policy.dailyMiB == 0 || used + settings.speedtestSizeKB * 1024 <= policy.dailyMiB * 1048576 else { return false }
+              policy.dailyMiB == 0 || used <= policy.dailyMiB * 1048576 - settings.speedtestSizeKB * 1024 else { return false }
         let interval = settings.speedtestIntervalSec * (ch.isActive ? 1 : multiplier)
         return last.map { now.timeIntervalSince($0) >= Double(interval) } ?? true
     }
@@ -558,17 +605,43 @@ public final class FailoverEngine: ObservableObject {
         guard speedTask == nil else { return }
         let manual = pendingManualTest
         pendingManualTest = false
-        let targets = channels.filter { channel in
-            if !manual && (lowPower || emergencyBadStreak > 0 || !probingInterfaces.contains(channel.interfaceName)) {
-                return false
+        let selected = manualIdentity
+        manualIdentity = nil
+        var states = speedStates
+        var targets: [NetworkChannel] = []
+        for ch in channels {
+            let key = ch.historyID
+            let policy = settings.links[ch.policyKey] ?? LinkPolicy()
+            var state = states[key] ?? SpeedTestState()
+            let old = state
+            let interval = settings.speedtestIntervalSec * (ch.isActive ? 1 : multiplier)
+            if manual && selected != nil && selected != ch.identity { continue }
+            if let attempt = state.lastAttempt, state.failures == 0 || state.failures == 3,
+               let next = state.next {
+                state.next = min(next, attempt.addingTimeInterval(Double(interval)))
             }
-            if !manual, now.timeIntervalSince(lastDownloadEnded) > 2 * Double(settings.pingIntervalSec),
-               (discovery.receiveRates[channel.interfaceName] ?? 0) >= 10 { return false }
-            return Self.shouldTest(channel, settings: settings, manual: manual, used: testBytes[channel.policyKey] ?? 0,
-                            last: lastSpeedtestAtByKey[channel.policyKey], now: now, multiplier: multiplier)
+            if !manual && (interval == 0 || !policy.automaticTests) { state.phase = .manual }
+            else if !manual && lowPower { state.phase = .power }
+            else if !manual && !ch.httpOK { state.phase = .offline }
+            else if !manual && !Self.shouldTest(ch, settings: settings, manual: false,
+                used: testBytes[ch.policyKey] ?? 0, last: nil, now: now, multiplier: multiplier) { state.phase = .budget }
+            else if !manual && (emergencyBadStreak > 0 ||
+                (now.timeIntervalSince(lastDownloadEnded) > 2 * Double(settings.pingIntervalSec) &&
+                 (discovery.receiveRates[ch.interfaceName] ?? 0) >= 10)) { state.phase = .busy }
+            else if !manual, let next = state.next, next > now {
+                state.phase = state.error.map(SpeedPhase.failed) ?? .scheduled
+            } else if manual || probingInterfaces.contains(ch.interfaceName) {
+                state.phase = .running
+                state.lastAttempt = now
+                state.next = nil
+                targets.append(ch)
+            } else { state.phase = .waiting }
+            if state.phase == .manual { state.next = nil }
+            if state != old { Diagnostics.shared.log("speed \(state.phase)") }
+            states[key] = state
         }
+        if states != speedStates { speedStates = states }
         guard !targets.isEmpty else { return }
-        for target in targets { lastSpeedtestAtByKey[target.policyKey] = now }
         isRunningSpeedtest = true
         let size = settings.speedtestSizeKB
         speedTask = Task { [weak self, prober] in
@@ -580,7 +653,7 @@ public final class FailoverEngine: ObservableObject {
                 }
                 for await (target, result) in group {
                     guard let self = self, !Task.isCancelled else { continue }
-                    self.recordSpeed(result, target: target)
+                    self.recordSpeed(result, target: target, manual: manual, multiplier: multiplier)
                 }
             }
             self?.lastDownloadEnded = Date()
@@ -590,21 +663,33 @@ public final class FailoverEngine: ObservableObject {
         }
     }
 
-    private func recordSpeed(_ result: SpeedProbeResult, target: NetworkChannel) {
-        self.refreshUsage()
-        self.testBytes[target.policyKey, default: 0] += Int(result.bytesDownloaded)
-        self.settingsStore.defaults.set(self.testBytes, forKey: "testBytes")
-        guard let speed = result.speedMbps,
-              let i = self.channels.firstIndex(where: { $0.identity == target.identity && $0.httpOK }) else { return }
-        var channel = self.channels[i]
+    private func recordSpeed(_ result: SpeedProbeResult, target: NetworkChannel, manual: Bool, multiplier: Int) {
+        refreshUsage()
+        let bytes = Metric.roundedBytes(result.bytesDownloaded)
+        let used = max(0, testBytes[target.policyKey] ?? 0)
+        testBytes[target.policyKey] = min(Int.max - bytes, used) + bytes
+        settingsStore.defaults.set(testBytes, forKey: "testBytes")
+        let index = channels.firstIndex { $0.identity == target.identity }
+        let speed = Metric.valid(result.speedMbps).flatMap { $0 > 0 ? $0 : nil }
+        let now = Date()
+        var state = speedStates[target.historyID] ?? SpeedTestState()
+        let error = result.failure ?? (speed == nil || index == nil ? SpeedFailure.invalid : nil)
+        state.finish(error: error, now: now, manual: manual,
+                     interval: settings.speedtestIntervalSec * (target.isActive ? 1 : multiplier))
+        speedStates[target.historyID] = state
+        Diagnostics.shared.log("speed result \(state.phase) bytes \(bytes)")
+        guard error == nil, let speed = speed, let i = index else { return }
+        var channel = channels[i]
+        if settings.saveHistory { archive?.append([(channel.historyID, now, nil, speed)]) }
+        channel.speedHistory.append(ChartPoint(timestamp: now, value: speed))
+        channel.speedHistory = Array(channel.speedHistory.suffix(60))
+        guard channel.httpOK else { channels[i] = channel; return }
         channel.speedMbps = speed
-        channel.lastSpeedTestAt = Date()
+        channel.lastSpeedTestAt = now
         channel.score = InterfaceProber.computeHealthScore(avgPingMs: channel.avgPingMs, jitterMs: channel.jitterMs,
             packetLossPct: channel.packetLossPct, httpOK: true, speedMbps: speed, ttfbMs: channel.ttfbMs)
         channel.status = InterfaceProber.classifyStatus(score: channel.score, httpOK: true,
             packetLossPct: channel.packetLossPct, avgPingMs: channel.avgPingMs)
-        channel.speedHistory.append(ChartPoint(timestamp: Date(), value: speed))
-        channel.speedHistory = Array(channel.speedHistory.suffix(60))
         self.channels[i] = channel
     }
 
@@ -616,8 +701,10 @@ public final class FailoverEngine: ObservableObject {
         isHomeFailback: Bool = false,
         isManual: Bool = false
     ) {
+        Diagnostics.shared.log(isManual ? "manual switch" : "automatic switch")
         switch outcome {
         case .success:
+            Diagnostics.shared.log("route confirmed")
             lastError = nil
             resetStreaks()
             discovery.invalidate()
@@ -650,9 +737,11 @@ public final class FailoverEngine: ObservableObject {
                 )
             }
         case .needsAuthorization:
+            Diagnostics.shared.log("authorization needed")
             isAuthorized = false
             lastError = l10n.errAuthRequired
         case .failed(let msg):
+            Diagnostics.shared.log("route failed")
             discovery.invalidate()
             lastSwitchAttemptFailed = Date()
             lastError = msg
@@ -724,7 +813,7 @@ public final class FailoverEngine: ObservableObject {
         func stableHome(_ ch: NetworkChannel) -> Bool {
             ch.httpOK && ch.effectiveLoss <= 2 && ch.score >= 60 &&
                 (ch.avgPingMs ?? ch.ttfbMs ?? 999) < (ch.icmpUnavailable ? 600 : 150) &&
-                (ch.speedMbps ?? ch.speedHistory.last?.value ?? 3) >= 3
+                (ch.freshSpeed(at: input.now, settings: input.settings) ?? 0) >= 3
         }
 
         // 1. Home Wi-Fi Priority Failback
@@ -779,7 +868,7 @@ public final class FailoverEngine: ObservableObject {
                         let l = L10n(lang: input.settings.language)
                         return FailoverDecisionOutput(
                             targetInterface: bestBackup.interfaceName,
-                            reason: !active.httpOK ? l.reasonLinkLost : l.reasonPacketLoss(Int(active.packetLossPct)),
+                            reason: !active.httpOK ? l.reasonLinkLost : l.reasonPacketLoss(Metric.rounded(active.packetLossPct)),
                             isHomeFailback: bestBackup.isHomeWiFi,
                             nextEmergencyBadStreak: 0,
                             nextBetterCandidateStreak: [:],
@@ -817,12 +906,9 @@ public final class FailoverEngine: ObservableObject {
             }
 
             let scoreDiff = candidate.score - active.score
-            let speedAdvantageOK: Bool = {
-                if let cSpeed = candidate.speedMbps, let aSpeed = active.speedMbps, aSpeed > 0.05 {
-                    return cSpeed >= aSpeed * 1.8
-                }
-                return true
-            }()
+            let candidateSpeed = candidate.freshSpeed(at: input.now, settings: input.settings)
+            let activeSpeed = active.freshSpeed(at: input.now, settings: input.settings)
+            let speedAdvantageOK = (candidateSpeed ?? 0) >= (activeSpeed ?? .infinity) * 1.8
 
             if candidate.httpOK && candidate.status == .healthy && scoreDiff >= input.settings.smartUpgradeScoreDelta && speedAdvantageOK {
                 let count = (nextBetter[candidate.interfaceName] ?? 0) + 1

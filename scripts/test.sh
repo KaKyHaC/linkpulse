@@ -21,6 +21,9 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   -framework UserNotifications \
   -framework Combine \
   "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/SparklineView.swift" \
+  "$ROOT_DIR/Sources/Telemetry.swift" \
+  "$ROOT_DIR/Sources/Diagnostics.swift" \
   "$ROOT_DIR/Sources/Localization.swift" \
   "$ROOT_DIR/Sources/HealthColor.swift" \
   "$ROOT_DIR/Sources/ShellRunner.swift" \

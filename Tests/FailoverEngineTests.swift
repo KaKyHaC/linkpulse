@@ -526,6 +526,40 @@ try? await Task.sleep(nanoseconds: 100_000_000)
 sleeper.cancel()
 let cancelled = await sleeper.value
 expect(cancelled.exitCode != 0 && Date().timeIntervalSince(cancelStart) < 3, "cancellation stops child process")
+
+let invalidStats = InterfaceProber.parsePingOutput("round-trip min/avg/max/stddev = 10/20/30/-nan ms")
+expect(invalidStats.avgMs == 20 && invalidStats.jitterMs == nil, "NaN jitter preserves valid latency")
+for bad in ["nan","inf","-inf","-1","1e300"] {
+    let stats = InterfaceProber.parsePingOutput("round-trip min/avg/max/stddev = 1/2/3/\(bad) ms")
+    expect(stats.jitterMs == nil && stats.maxMs == 3, "reject invalid jitter \(bad)")
+    expect(InterfaceProber.parseCurlSpeed("200 \(bad) 120000 1").bytes == 0, "reject invalid payload \(bad)")
+    expect(InterfaceProber.parseCurlTrace("200 \(bad)").ttfbMs == nil, "reject invalid timing \(bad)")
+}
+let weird: [Double] = [.nan, -.infinity, .infinity, 1e300, -1, 0.42]
+let cleaned = SparklineView.clean(weird.map { ChartPoint(timestamp: now, value: $0) })
+expect(cleaned.count == 1 && cleaned.first?.value == 0.42, "plot excludes invalid values without losing fractional jitter")
+let dense = (0..<30000).map { ChartPoint(timestamp: now.addingTimeInterval(Double($0)), value: $0 == 777 ? 1000 : 2) }
+let compressed = SparklineView.clean(dense)
+expect(compressed.count <= 360 && compressed.contains { $0.value == 1000 }, "24h plot preserves spikes within render budget")
+var retry = SpeedTestState()
+for delay in [30,60,300] {
+    retry.finish(error: .timeout, now: now, manual: false, interval: 300)
+    expect(retry.next == now.addingTimeInterval(Double(delay)), "retry/backoff \(delay)s")
+}
+retry.finish(error: nil, now: now, manual: false, interval: 300)
+expect(retry.failures == 0 && retry.error == nil, "successful download resets retry state")
+var unknown = slowHome
+unknown.speedMbps = nil
+unknown.lastSpeedTestAt = nil
+expect(decide(unknown, fast, .bestQuality) == nil, "cannot upgrade from unmeasured link")
+var expired = wifiRecovered
+expired.lastSpeedTestAt = now.addingTimeInterval(-9000)
+expired.speedHistory = [ChartPoint(timestamp: now, value: 99)]
+expect(decide(iphoneActive, expired) == nil, "stale archive cannot trigger home return")
+var freshBackup = iphoneGood
+freshBackup.speedMbps = nil
+expect(decide(wifiDead, freshBackup, .failoverOnly) == "en5", "emergency accepts fresh HTTPS without speed")
+await testPersistence()
 await testMonitoring(store)
 if failures > 0 {
     fputs("Total failures: \(failures)\n", stderr)
@@ -580,4 +614,66 @@ private func testMonitoring(_ store: SettingsStore) async {
     try? await Task.sleep(nanoseconds: 100_000_000)
     expect(engine.activeChannel?.history.count == (samples ?? 0) + 1, "wake refreshes connections")
     engine.stop()
+
+    let pair = FailoverEngine(store: store, prober: SimulatedProber()) {
+        ["en0", "en5"].map { name in
+            DiscoveredInterface(interfaceName: name, serviceName: name, hardwarePort: name,
+                ipAddress: "192.168.1.2", gateway: "192.168.1.1", ssid: nil,
+                kind: .ethernet, isPrimaryDefaultRoute: name == "en0")
+        }
+    }
+    await pair.runProbeCycle(forceSpeedtest: false)
+    if let active = pair.activeChannel { pair.testSpeed(active) }
+    try? await Task.sleep(nanoseconds: 550_000_000)
+    expect(pair.activeChannel?.speedHistory.count == 1 && pair.channels.last?.speedHistory.isEmpty == true,
+           "Test now downloads only on the selected interface")
+    pair.stop()
+}
+
+private func testPersistence() async {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let now = Date()
+    let sample = ProbeSample(timestamp: now, avgPingMs: 18, jitterMs: 0.2, packetLossPct: 0,
+                             httpOK: true, ttfbMs: 90, speedMbps: nil, score: 75)
+    let first = TelemetryStore(directory: dir)
+    first.append([("a", now, sample, nil), ("a", now, nil, 25), ("b", now, nil, 10),
+                  ("a", now.addingTimeInterval(-90000), nil, 90)])
+    let current = await first.read("a", since: .distantPast)
+    expect(current.probes.count == 1 && current.speeds.map(\.value) == [25], "history respects identity and 24 hour expiry")
+    let restored = TelemetryStore(directory: dir)
+    let series = await restored.read("b", since: .distantPast)
+    expect(series.speeds.first?.value == 10, "second database connection reads saved speed")
+    restored.clear()
+    let empty = await restored.read("b", since: .distantPast)
+    expect(empty.speeds.isEmpty, "history clears")
+    let badDir = dir.appendingPathComponent("bad")
+    try? FileManager.default.createDirectory(at: badDir, withIntermediateDirectories: true)
+    try? Data(repeating: 255, count: 4096).write(to: badDir.appendingPathComponent("history.sqlite"))
+    let broken = TelemetryStore(directory: badDir)
+    let fallback = await broken.read("a", since: .distantPast)
+    expect(fallback.probes.isEmpty, "corrupt database falls back to live samples")
+    let logger = Diagnostics(directory: dir)
+    logger.start { _ in }
+    logger.log("chart jitter points 3")
+    let report = await logger.report()
+    expect(report.contains("chart jitter points 3"), "report includes recent diagnostics")
+    let log = dir.appendingPathComponent("events-0.log")
+    try? Data(repeating: 65, count: 999999).write(to: log)
+    logger.log("rotate")
+    let rotated = await logger.report(full: true)
+    expect(rotated.contains("rotate") && FileManager.default.fileExists(atPath: dir.appendingPathComponent("events-1.log").path),
+           "diagnostics rotate at one megabyte")
+    logger.clear()
+    let cleared = await logger.report(full: true)
+    expect(!cleared.contains("rotate") && cleared.count < 512, "clear diagnostics removes rotated files")
+    logger.stop()
+    expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("session").path), "clean exit removes session marker")
+    let ips = """
+    {}
+    {"pid":123,"procName":"LinkPulse","exception":{"type":"EXC_BREAKPOINT"},"faultingThread":0,"threads":[{"frames":[{"imageIndex":0,"imageOffset":392956,"symbol":"SparklineView.formatVal(_:)"}]}],"path":"/Users/private","ssid":"private","ip":"192.168.0.1"}
+    """
+    let summary = Diagnostics.summary(Data(ips.utf8), pid: 123)
+    expect(summary == "EXC_BREAKPOINT\nLinkPulse + 392956 SparklineView.formatVal(_:)", "report includes only permitted crash details")
+    expect(Diagnostics.summary(Data(ips.utf8), pid: 999) == nil, "ignore unrelated crash reports")
 }

@@ -22,6 +22,7 @@ public struct SpeedProbeResult: Equatable {
     public let interfaceName: String
     public let speedMbps: Double?
     public let bytesDownloaded: Double
+    var failure: SpeedFailure? = nil
 }
 
 protocol ChannelProbing: Sendable {
@@ -109,13 +110,16 @@ public actor InterfaceProber: ChannelProbing {
             timeout: Double(curlMaxTime) + 1.5
         )
 
-        // Note: curl exit code 28 (timeout) may still have valid partial bytes & speed_download in stdout
+        // Count partial downloads against the budget even if the measurement failed.
         let parsed = Self.parseCurlSpeed(res.stdout)
-        return SpeedProbeResult(
-            interfaceName: interface,
-            speedMbps: parsed.speedMbps,
-            bytesDownloaded: parsed.bytes
-        )
+        let code = res.stdout.split(whereSeparator: { $0.isWhitespace }).first.flatMap { Int($0) } ?? 0
+        let failure: SpeedFailure?
+        if res.timedOut || res.exitCode == 28 { failure = .timeout }
+        else if res.exitCode != 0 { failure = .transport(res.exitCode) }
+        else if (300...599).contains(code) { failure = .http(code) }
+        else { failure = parsed.speedMbps == nil ? .invalid : nil }
+        return SpeedProbeResult(interfaceName: interface, speedMbps: failure == nil ? parsed.speedMbps : nil,
+                                bytesDownloaded: parsed.bytes, failure: failure)
     }
 
     nonisolated private static func sanitizedPingHost(_ raw: String) -> String {
@@ -186,7 +190,7 @@ public actor InterfaceProber: ChannelProbing {
                         .replacingOccurrences(of: "packet loss", with: "")
                         .replacingOccurrences(of: "%", with: "")
                         .trimmingCharacters(in: .whitespaces)
-                    if let loss = Double(lossStr) {
+                    if let loss = Metric.valid(Double(lossStr), max: 100) {
                         lossPct = loss
                     }
                 }
@@ -195,7 +199,8 @@ public actor InterfaceProber: ChannelProbing {
                 let rhs = line.replacingOccurrences(of: "round-trip min/avg/max/stddev =", with: "")
                     .replacingOccurrences(of: "ms", with: "")
                     .trimmingCharacters(in: .whitespaces)
-                let nums = rhs.split(separator: "/").compactMap { Double($0) }
+                let nums = rhs.split(separator: "/", omittingEmptySubsequences: false).map { Metric.valid(Double($0)) }
+                if nums.count != 4 || nums.contains(where: { $0 == nil }) { Diagnostics.shared.log("invalid ping metric") }
                 if nums.count == 4 {
                     minMs = nums[0]
                     avgMs = nums[1]
@@ -226,7 +231,7 @@ public actor InterfaceProber: ChannelProbing {
             return (false, nil)
         }
         let ok = (200...299).contains(code)
-        return (ok, ok ? ttfbSec * 1000.0 : nil)
+        return (ok, ok ? Metric.valid(ttfbSec * 1000.0) : nil)
     }
 
     nonisolated public static func parseCurlSpeed(_ output: String) -> (httpOK: Bool, bytes: Double, speedMbps: Double?) {
@@ -235,12 +240,12 @@ public actor InterfaceProber: ChannelProbing {
             .map(String.init)
         guard parts.count >= 4,
               let code = Int(parts[0]),
-              let bytes = Double(parts[1]),
+              let bytes = Metric.valid(Double(parts[1]), max: 100_000_000),
               let bytesPerSec = Double(parts[2].replacingOccurrences(of: ",", with: ".")) else {
             return (false, 0, nil)
         }
         let ok = (200...299).contains(code) && bytes > 0 && bytesPerSec > 0
-        let mbps = ok ? (bytesPerSec * 8.0) / 1_000_000.0 : nil
+        let mbps = ok ? Metric.valid((bytesPerSec * 8.0) / 1_000_000.0) : nil
         return (ok, bytes, mbps)
     }
 
@@ -252,21 +257,40 @@ public actor InterfaceProber: ChannelProbing {
         speedMbps: Double?,
         ttfbMs: Double? = nil
     ) -> Int {
-        if !httpOK && packetLossPct >= 99.9 {
-            return 0
-        }
-        if !httpOK && avgPingMs == nil {
-            return 0
+        breakdown(avgPingMs: avgPingMs, jitterMs: jitterMs, packetLossPct: packetLossPct,
+                  httpOK: httpOK, speedMbps: speedMbps, ttfbMs: ttfbMs).score
+    }
+
+    struct Breakdown {
+        let score: Int
+        let base, loss, delay, jitter, https: Double
+    }
+
+    nonisolated static func breakdown(
+        avgPingMs: Double?,
+        jitterMs: Double?,
+        packetLossPct: Double,
+        httpOK: Bool,
+        speedMbps: Double?,
+        ttfbMs: Double? = nil
+    ) -> Breakdown {
+        let avgPingMs = Metric.valid(avgPingMs)
+        let jitterMs = Metric.valid(jitterMs)
+        let ttfbMs = Metric.valid(ttfbMs)
+        let packetLossPct = Metric.valid(packetLossPct, max: 100) ?? 100
+        if !httpOK && (packetLossPct >= 99.9 || avgPingMs == nil) {
+            return Breakdown(score: 0, base: 0, loss: 0, delay: 0, jitter: 0, https: 0)
         }
 
         var baseScore: Double
-        if let speed = speedMbps {
+        if let speed = Metric.valid(speedMbps), speed > 0 {
             // Logarithmic curve: 0.25 Mbps -> ~20, 1 Mbps -> ~45, 5 Mbps -> ~74, 20+ Mbps -> ~95
             let clamped = max(0.05, min(speed, 100.0))
             baseScore = 45.0 + 38.0 * log10(clamped)
             baseScore = max(12.0, min(98.0, baseScore))
         } else if httpOK {
-            baseScore = 62.0
+            // A provisional estimate is capped below high-throughput measured links.
+            baseScore = 80 - min(20, (ttfbMs ?? 300) / 40)
         } else {
             baseScore = 35.0
         }
@@ -289,7 +313,9 @@ public actor InterfaceProber: ChannelProbing {
         if !httpOK && avgPingMs != nil && packetLossPct < 50.0 {
             raw = max(10.0, raw)
         }
-        return Int(max(httpOK ? 1 : 0, min(100, raw.rounded())))
+        let score = Metric.rounded(max(httpOK ? 1 : 0, min(100, raw.rounded())))
+        return Breakdown(score: score, base: baseScore, loss: lossPenalty,
+                         delay: pingPenalty, jitter: jitterPenalty, https: httpPenalty)
     }
 
     nonisolated public static func classifyStatus(score: Int, httpOK: Bool, packetLossPct: Double, avgPingMs: Double? = 0) -> ChannelStatus {

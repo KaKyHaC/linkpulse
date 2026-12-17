@@ -32,7 +32,7 @@ struct ScreenshotRenderer {
             )
         }
 
-        let wifiChannel = NetworkChannel(
+        var wifiChannel = NetworkChannel(
             interfaceName: "en0",
             serviceName: "Wi-Fi",
             ipAddress: "192.168.1.42",
@@ -133,6 +133,7 @@ struct ScreenshotRenderer {
             manualHomeInterfaces: []
         )
 
+        wifiChannel.speedHistory = [ChartPoint(timestamp: now, value: 48.2)]
         let engine = FailoverEngine(
             demoChannels: [wifiChannel, iphoneChannel, androidChannel],
             demoEvents: demoEvents,
@@ -144,6 +145,34 @@ struct ScreenshotRenderer {
         renderTab(.dashboard, engine: engine, to: "\(outDir)/dashboard.png")
         renderTab(.settings, engine: engine, to: "\(outDir)/settings.png")
         renderTab(.guide, engine: engine, to: "\(outDir)/guide.png")
+        if CommandLine.arguments.contains("--stress") {
+            var uk = demoSettings
+            uk.language = .uk
+            let alternate = FailoverEngine(demoChannels: [wifiChannel, iphoneChannel, androidChannel],
+                                            demoEvents: demoEvents, settings: uk)
+            renderTab(.dashboard, engine: alternate, to: "\(outDir)/dashboard-uk.png")
+            renderTab(.settings, engine: alternate, to: "\(outDir)/settings-uk.png")
+            let plot = NSHostingView(rootView: ChannelPlot(engine: engine, ch: wifiChannel, metric: .constant(.speed)))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 200),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = plot
+            for i in 0..<1000 {
+                autoreleasepool {
+                    let jitter = [Double.nan, .infinity, -.infinity, 1e300, 0.25][i % 5]
+                    wifiChannel.history.append(ProbeSample(timestamp: Date(), avgPingMs: 12, jitterMs: jitter,
+                        packetLossPct: 0, httpOK: true, ttfbMs: 100, speedMbps: nil, score: 80))
+                    wifiChannel.history = Array(wifiChannel.history.suffix(100))
+                    plot.rootView = ChannelPlot(engine: i % 4 < 2 ? engine : alternate, ch: wifiChannel,
+                        metric: .constant(i % 2 == 0 ? .speed : .jitter))
+                    plot.layoutSubtreeIfNeeded()
+                    window.display()
+                    if i % 100 == 0 { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+                }
+            }
+            window.close()
+            print("Rendered 1000 alternating Speed/Jitter states")
+        }
         print("Rendered screenshots to \(outDir)")
     }
 
@@ -174,6 +203,7 @@ struct ScreenshotRenderer {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = .clear
         window.isOpaque = false

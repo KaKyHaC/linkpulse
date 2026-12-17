@@ -50,6 +50,9 @@ public struct SparklineView: View {
     public let fallbackColor: Color
     public let fixedBounds: (min: Double, max: Double)?
     public let l10n: L10n
+    private let average: Double
+    let fractional: Bool
+    let emptyLabel: String?
 
     @State private var hoverX: CGFloat?
 
@@ -66,9 +69,13 @@ public struct SparklineView: View {
         isSpeedUnit: Bool = false,
         fallbackColor: Color = .green,
         fixedBounds: (min: Double, max: Double)? = nil,
-        l10n: L10n = L10n(lang: .en)
+        l10n: L10n = L10n(lang: .en), fractional: Bool = false, emptyLabel: String? = nil
     ) {
-        self.points = points
+        let valid = points.filter(Self.valid)
+        self.average = valid.isEmpty ? 0 : valid.reduce(0) { $0 + $1.value } / Double(valid.count)
+        self.points = Self.reducePoints(valid)
+        self.fractional = fractional
+        self.emptyLabel = emptyLabel
         self.isLowerBetter = isLowerBetter
         self.unitSuffix = unitSuffix
         self.isSpeedUnit = isSpeedUnit
@@ -77,11 +84,34 @@ public struct SparklineView: View {
         self.l10n = l10n
     }
 
+    static func clean(_ points: [ChartPoint]) -> [ChartPoint] {
+        reducePoints(points.filter(valid))
+    }
+
+    private static func valid(_ point: ChartPoint) -> Bool {
+        Metric.valid(point.value) != nil && abs(point.timestamp.timeIntervalSince1970) < 100_000_000_000
+    }
+
+    private static func reducePoints(_ points: [ChartPoint]) -> [ChartPoint] {
+        let sorted = points.sorted { $0.timestamp < $1.timestamp }
+        guard sorted.count > 360 else { return sorted }
+        var result: [ChartPoint] = []
+        let strideSize = (sorted.count + 178) / 179
+        for start in stride(from: 0, to: sorted.count, by: strideSize) {
+            let group = sorted[start..<min(sorted.count, start + strideSize)]
+            if let low = group.min(by: { $0.value < $1.value }),
+               let high = group.max(by: { $0.value < $1.value }) {
+                result += low.timestamp < high.timestamp ? [low, high] : [high, low]
+            }
+        }
+        return [sorted[0]] + result + [sorted[sorted.count - 1]]
+    }
+
     public var body: some View {
         let values = points.map { $0.value }
         let minVal = values.min() ?? 0
         let maxVal = values.max() ?? 1
-        let avgVal = values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
+        let avgVal = average
 
         VStack(alignment: .leading, spacing: 5) {
             GeometryReader { geo in
@@ -165,9 +195,14 @@ public struct SparklineView: View {
                 } else {
                     HStack {
                         Spacer()
-                        Text(l10n.collectingSamples)
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
+                        if let point = points.first {
+                            Text(formatWithUnit(point.value) + " · " + Self.timeFormatter.string(from: point.timestamp))
+                                .font(.system(size: 14, weight: .medium, design: .monospaced))
+                        } else {
+                            Text(emptyLabel ?? l10n.collectingSamples)
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
                         Spacer()
                     }
                     .frame(maxHeight: .infinity)
@@ -300,16 +335,20 @@ public struct SparklineView: View {
     }
 
     private func formatVal(_ val: Double) -> String {
+        guard Metric.valid(val) != nil else { return "—" }
+        if fractional { return String(format: "%.1f", val) }
         if isSpeedUnit {
             return val < 1.0 ? String(format: "%.2f", val) : String(format: "%.1f", val)
         }
-        return "\(Int(val.rounded()))"
+        return "\(Metric.rounded(val))"
     }
 
     private func formatScale(_ val: Double) -> String {
+        guard Metric.valid(val) != nil else { return "—" }
+        if fractional { return String(format: "%.1f", val) }
         if isSpeedUnit {
-            return val < 10.0 ? String(format: "%.1f", val) : "\(Int(val.rounded()))"
+            return val < 10.0 ? String(format: "%.1f", val) : "\(Metric.rounded(val))"
         }
-        return "\(Int(val.rounded()))"
+        return "\(Metric.rounded(val))"
     }
 }

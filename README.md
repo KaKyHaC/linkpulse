@@ -34,6 +34,8 @@
   </tr>
 </table>
 
+Українською — [панель моніторингу](docs/screenshots/dashboard-uk.png) · [налаштування](docs/screenshots/settings-uk.png)
+
 ---
 
 ## Why LinkPulse?
@@ -48,11 +50,11 @@ Changing networks can change your public IP. Calls, SSH sessions and VPNs may re
 
 | Policy | Behaviour |
 |---|---|
-| Prefer home Wi-Fi (default) | Keep a qualifying home connection. Return after three fresh qualifying checks. A known speed below 3 Mbps blocks priority return. |
+| Prefer home Wi-Fi (default) | Keep a qualifying home connection. Return after three fresh qualifying checks. Priority return requires a fresh speed measurement of at least 3 Mbps. |
 | Best quality | Compare all eligible connections without giving a home network special treatment. |
 | Failover only | Switch automatically only after a confirmed problem. Use Select to return manually. |
 
-Emergency switching requires two bad checks and a fresh HTTPS-confirmed alternative. The second check polls all connections. Emergency changes have a 15-second cooldown. Quality upgrades require four fresh superior measurements and respect a separate cooldown (45 seconds by default). When several emergency backups qualify, higher priority wins, then higher score.
+Emergency switching requires two bad checks and a fresh HTTPS-confirmed alternative. The second check polls all connections. Emergency changes have a 15-second cooldown. Quality upgrades require current speed results on both links and four fresh superior health checks and respect a separate cooldown (45 seconds by default). When several emergency backups qualify, higher priority wins, then higher score.
 
 - **Auto** uses the selected policy. **Lock** prevents manual and automatic switches by LinkPulse. Right-click the lock for a timer. **Pause** leaves monitoring and manual switching available.
 - **Check now** refreshes health for all connections. The lightning button requests a speed test on all channels. Speed tests run independently of routing decisions.
@@ -70,6 +72,16 @@ Use Settings → Connections to adjust emergency priority, automatic selection, 
 Low Power Mode reduces the ping count and suppresses scheduled speed tests. Inbound traffic of at least 10 Mbps can defer scheduled downloads. Speed history contains actual measurements. Separate timestamps show the last speed test and backup health checks.
 
 ---
+
+## Charts and diagnostics in 1.1.1
+
+Select a chart period of 5 minutes, 15 minutes, 1 hour or 24 hours. Speed shows the first measured value immediately. **Test now** on Speed runs a manual download on the active connection only. The lightning button tests all connections. Both manual actions bypass scheduled test limits. Failed automatic tests are eligible for retries after 30 and 60 seconds, subject to health checks, power and traffic limits.
+
+Click the score for details. **Measured** uses a current speed result. **Estimated** uses HTTPS timing, ping, loss and jitter when available. **Stale** indicates an expired or invalidated speed result. **Unavailable** indicates insufficient connectivity data. A missing or invalid jitter sample is omitted. The chart uses the standard deviation reported by ping.
+
+Settings → Diagnostics controls local chart history. LinkPulse keeps up to 24 hours of measurements in SQLite in Application Support/LinkPulse, using hashed connection identifiers. Clearing history also removes the current graph samples. Archived values never participate in routing decisions.
+
+Local diagnostics rotate across three files of 1 MB each. After an unexpected exit, LinkPulse offers a report on the next launch. It includes recent events and, when available, a summary of the matching macOS crash report. Review and edit the report before opening a draft to d.v.barannik@gmail.com, or export it as text. LinkPulse never sends a report automatically.
 
 ## Installation
 

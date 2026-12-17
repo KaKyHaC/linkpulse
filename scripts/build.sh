@@ -11,6 +11,8 @@ SDK_PATH="$(xcrun --show-sdk-path)"
 
 SOURCES=(
   "$ROOT_DIR/Sources/Models.swift"
+  "$ROOT_DIR/Sources/Telemetry.swift"
+  "$ROOT_DIR/Sources/Diagnostics.swift"
   "$ROOT_DIR/Sources/Localization.swift"
   "$ROOT_DIR/Sources/HealthColor.swift"
   "$ROOT_DIR/Sources/ShellRunner.swift"
@@ -20,6 +22,8 @@ SOURCES=(
   "$ROOT_DIR/Sources/NotificationManager.swift"
   "$ROOT_DIR/Sources/FailoverEngine.swift"
   "$ROOT_DIR/Sources/SparklineView.swift"
+  "$ROOT_DIR/Sources/ChannelPlot.swift"
+  "$ROOT_DIR/Sources/DiagnosticViews.swift"
   "$ROOT_DIR/Sources/SetupGuideView.swift"
   "$ROOT_DIR/Sources/SettingsView.swift"
   "$ROOT_DIR/Sources/PopoverView.swift"

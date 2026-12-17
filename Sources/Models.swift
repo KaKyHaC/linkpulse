@@ -242,6 +242,7 @@ public struct LinkPolicy: Codable, Equatable {
 }
 
 public struct AppSettings: Codable, Equatable {
+    public var saveHistory = true
     public var menuMetric: MenuMetric = .automatic
     public var routingPolicy: RoutingPolicy = .preferHome
     public var links: [String: LinkPolicy] = [:]
@@ -312,6 +313,7 @@ public struct AppSettings: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings.default
+        saveHistory = try c.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? true
         menuMetric = try c.decodeIfPresent(MenuMetric.self, forKey: .menuMetric) ?? .automatic
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .preferHome
         links = try c.decodeIfPresent([String: LinkPolicy].self, forKey: .links) ?? [:]
@@ -329,6 +331,16 @@ public struct AppSettings: Codable, Equatable {
         self.antiFlapCooldownSec = try c.decodeIfPresent(TimeInterval.self, forKey: .antiFlapCooldownSec) ?? d.antiFlapCooldownSec
         self.customNamesByKey = try c.decodeIfPresent([String: String].self, forKey: .customNamesByKey) ?? d.customNamesByKey
         self.manualHomeInterfaces = try c.decodeIfPresent([String].self, forKey: .manualHomeInterfaces) ?? d.manualHomeInterfaces
+        pingIntervalSec = min(60, max(2, pingIntervalSec))
+        speedtestSizeKB = min(4096, max(64, speedtestSizeKB))
+        speedtestIntervalSec = min(86400, max(0, speedtestIntervalSec))
+        emergencyLossThresholdPct = min(100, max(1, emergencyLossThresholdPct))
+        antiFlapCooldownSec = min(3600, max(0, antiFlapCooldownSec))
+        links = links.mapValues { policy in
+            var safe = policy
+            safe.dailyMiB = min(100000, max(0, policy.dailyMiB))
+            return safe
+        }
     }
 
     public func applyingPreset(_ preset: SettingsPreset) -> AppSettings {
@@ -414,5 +426,57 @@ public final class SettingsStore {
         } else {
             defaults.removeObject(forKey: originalGatewayKey)
         }
+    }
+}
+
+enum Metric {
+    static func valid(_ value: Double?, max: Double = 1_000_000) -> Double? {
+        guard let value = value, value.isFinite, value >= 0, value <= max else { return nil }
+        return value
+    }
+
+    static func roundedBytes(_ value: Double) -> Int {
+        valid(value, max: 100_000_000).flatMap { Int(exactly: $0.rounded(.down)) } ?? 0
+    }
+
+    static func rounded(_ value: Double) -> Int {
+        valid(value).flatMap { Int(exactly: $0.rounded()) } ?? 0
+    }
+}
+
+enum ScoreConfidence { case measured, estimated, stale, unavailable }
+
+extension NetworkChannel {
+    func freshSpeed(at now: Date, settings: AppSettings) -> Double? {
+        let ttl = max(300, Double(settings.speedtestIntervalSec) * (isActive ? 2 : 8))
+        guard let date = lastSpeedTestAt, now.timeIntervalSince(date) >= -1,
+              now.timeIntervalSince(date) < ttl, let speed = Metric.valid(speedMbps), speed > 0 else { return nil }
+        return speed
+    }
+
+    func confidence(at now: Date, settings: AppSettings) -> ScoreConfidence {
+        guard lastProbeAt != nil, httpOK || avgPingMs != nil else { return .unavailable }
+        if freshSpeed(at: now, settings: settings) != nil { return .measured }
+        return lastSpeedTestAt == nil ? .estimated : .stale
+    }
+}
+
+enum SpeedFailure: Equatable { case timeout, http(Int), transport(Int32), invalid }
+enum SpeedPhase: Equatable {
+    case waiting, running, manual, power, busy, budget, offline, scheduled, failed(SpeedFailure)
+}
+struct SpeedTestState: Equatable {
+    var phase: SpeedPhase = .waiting
+    var lastAttempt: Date?
+    var next: Date?
+    var failures = 0
+    var error: SpeedFailure?
+
+    mutating func finish(error: SpeedFailure?, now: Date, manual: Bool, interval: Int) {
+        self.error = error
+        failures = error == nil || manual ? 0 : (failures % 3) + 1
+        let delay = failures == 1 ? 30 : failures == 2 ? 60 : interval
+        next = interval > 0 ? now.addingTimeInterval(Double(delay)) : nil
+        phase = error.map(SpeedPhase.failed) ?? (interval > 0 ? .scheduled : .manual)
     }
 }

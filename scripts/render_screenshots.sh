@@ -21,6 +21,8 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   -framework UserNotifications \
   -framework Combine \
   "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/Telemetry.swift" \
+  "$ROOT_DIR/Sources/Diagnostics.swift" \
   "$ROOT_DIR/Sources/Localization.swift" \
   "$ROOT_DIR/Sources/HealthColor.swift" \
   "$ROOT_DIR/Sources/ShellRunner.swift" \
@@ -30,6 +32,8 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   "$ROOT_DIR/Sources/NotificationManager.swift" \
   "$ROOT_DIR/Sources/FailoverEngine.swift" \
   "$ROOT_DIR/Sources/SparklineView.swift" \
+  "$ROOT_DIR/Sources/ChannelPlot.swift" \
+  "$ROOT_DIR/Sources/DiagnosticViews.swift" \
   "$ROOT_DIR/Sources/SetupGuideView.swift" \
   "$ROOT_DIR/Sources/SettingsView.swift" \
   "$ROOT_DIR/Sources/PopoverView.swift" \
@@ -37,7 +41,7 @@ swiftc -module-cache-path "${TMPDIR:-/tmp}/linkpulse-modules-$UID" \
   -o "$BIN_OUT"
 
 echo "==> Rendering 2x Retina screenshots..."
-"$BIN_OUT" "$OUT_DIR"
+"$BIN_OUT" "$OUT_DIR" "$@"
 rm -f "$BIN_OUT"
 
 echo "==> Exporting 256x256 app-icon.png..."
