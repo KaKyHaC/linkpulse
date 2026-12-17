@@ -69,7 +69,7 @@ Health checks average recent packet loss over up to ten prior measurements withi
 
 Use Settings → Connections to adjust emergency priority, automatic selection, scheduled downloads and the per-connection daily download budget. Manual mode suppresses all scheduled speed tests, including startup and reconnection. Explicit manual tests override the budget. Counters record measured download payload in MiB, excluding TLS, DNS, health checks and application traffic. They reset at local midnight on the next cycle.
 
-Low Power Mode reduces the ping count and suppresses scheduled speed tests. Inbound traffic of at least 10 Mbps can defer scheduled downloads. Speed history contains actual measurements. Separate timestamps show the last speed test and backup health checks.
+Low Power Mode reduces the ping count and permits one initial automatic speed test on the active connection, then pauses scheduled tests. Automatic tests still respect the connection settings, daily budget and traffic deferrals. Inbound traffic of at least 10 Mbps can defer scheduled downloads. Speed history contains actual measurements. Separate timestamps show the last speed test and backup health checks.
 
 ---
 

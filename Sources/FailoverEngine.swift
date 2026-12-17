@@ -92,6 +92,7 @@ public final class FailoverEngine: ObservableObject {
     private let settingsStore: SettingsStore
     private let discovery = NetworkDiscovery()
     private let prober: ChannelProbing
+    private let powerMode: () -> Bool
     private let discover: @MainActor () async -> [DiscoveredInterface]
     private let switcher: RouteSwitcher
     private let notifier = NotificationManager()
@@ -106,7 +107,7 @@ public final class FailoverEngine: ObservableObject {
     private var stopped = false
     private var sleeping = false
     private var lastDownloadEnded = Date.distantPast
-    private var lowPower: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    private var lowPower: Bool { powerMode() }
 
     func setSleeping(_ value: Bool) {
         Diagnostics.shared.log(value ? "sleep" : "wake")
@@ -164,10 +165,12 @@ public final class FailoverEngine: ObservableObject {
     }
 
     init(store: SettingsStore, prober: ChannelProbing,
+         powerMode: @escaping () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled },
          discover: (@MainActor () async -> [DiscoveredInterface])? = nil) {
         self.settingsStore = store
         self.settings = store.loadSettings()
         self.prober = prober
+        self.powerMode = powerMode
         self.switcher = RouteSwitcher(settingsStore: store)
         self.discover = discover ?? { [discovery] in await discovery.discoverActiveInterfaces().interfaces }
     }
@@ -182,6 +185,7 @@ public final class FailoverEngine: ObservableObject {
         self.settingsStore = SettingsStore()
         self.settings = settings
         self.prober = InterfaceProber()
+        self.powerMode = { ProcessInfo.processInfo.isLowPowerModeEnabled }
         self.switcher = RouteSwitcher(settingsStore: settingsStore)
         self.discover = { [] }
         self.channels = demoChannels
@@ -648,10 +652,11 @@ public final class FailoverEngine: ObservableObject {
                 state.next = min(next, attempt.addingTimeInterval(Double(interval)))
             }
             if !manual && (interval == 0 || !policy.automaticTests) { state.phase = .manual }
-            else if !manual && lowPower { state.phase = .power }
             else if !manual && !ch.httpOK { state.phase = .offline }
             else if !manual && !Self.shouldTest(ch, settings: settings, manual: false,
                 used: testBytes[ch.policyKey] ?? 0, last: nil, now: now, multiplier: multiplier) { state.phase = .budget }
+            // One initial attempt on the active connection is allowed in Low Power Mode.
+            else if !manual && lowPower && !(ch.isActive && state.lastAttempt == nil) { state.phase = .power }
             else if !manual && (emergencyBadStreak > 0 ||
                 (now.timeIntervalSince(lastDownloadEnded) > 2 * Double(settings.pingIntervalSec) &&
                  (discovery.receiveRates[ch.interfaceName] ?? 0) >= 10)) { state.phase = .busy }

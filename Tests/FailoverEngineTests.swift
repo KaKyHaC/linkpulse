@@ -695,6 +695,23 @@ private func testMonitoring(_ store: SettingsStore) async {
     expect(engine.activeChannel != nil && beforeWake == engine.activeChannel?.historyID, "hidden Wi-Fi history survives sleep without disconnect")
     engine.stop()
 
+    var ecoSettings = AppSettings.default
+    ecoSettings.speedtestIntervalSec = 300
+    store.saveSettings(ecoSettings)
+    let eco = FailoverEngine(store: store, prober: SimulatedProber(), powerMode: { true }) {
+        [DiscoveredInterface(interfaceName: "en0", serviceName: "Wi-Fi", hardwarePort: "Wi-Fi",
+            ipAddress: "192.168.1.2", gateway: "192.168.1.1", ssid: "Eco test", kind: .wifi, isPrimaryDefaultRoute: true)]
+    }
+    await eco.runProbeCycle(forceSpeedtest: false)
+    expect(eco.isRunningSpeedtest, "low power permits first active connection speed test")
+    try? await Task.sleep(nanoseconds: 500_000_000)
+    await eco.runProbeCycle(forceSpeedtest: false)
+    expect(eco.activeChannel?.speedMbps == 20 && eco.activeChannel?.speedHistory.count == 1 &&
+           !eco.isRunningSpeedtest && eco.speedStates[eco.activeChannel!.historyID]?.phase == .power,
+           "low power preserves first result and pauses subsequent automatic tests")
+    eco.stop()
+
+    store.saveSettings(settings)
     let pair = FailoverEngine(store: store, prober: SimulatedProber()) {
         ["en0", "en5"].map { name in
             DiscoveredInterface(interfaceName: name, serviceName: name, hardwarePort: name,
