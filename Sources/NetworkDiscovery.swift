@@ -26,7 +26,7 @@ public struct DiscoveredInterface: Equatable {
 public final class NetworkDiscovery {
     private var dynamicStore: SCDynamicStore?
     private var runLoopSource: CFRunLoopSource?
-    private var onLinkChangeHandler: ((String) -> Void)?
+    private var onLinkChangeHandler: ((String, Bool?) -> Void)?
     private var onChangeHandler: (() -> Void)?
     private var debounceWorkItem: DispatchWorkItem?
     private var cachedServices: [NetworkServiceEntry] = []
@@ -58,7 +58,7 @@ public final class NetworkDiscovery {
         stopWatching()
     }
 
-    public func startWatching(onLinkChange: @escaping (String) -> Void = { _ in }, onChange: @escaping () -> Void) {
+    public func startWatching(onLinkChange: @escaping (String, Bool?) -> Void = { _, _ in }, onChange: @escaping () -> Void) {
         stopWatching()
         self.onLinkChangeHandler = onLinkChange
         self.onChangeHandler = onChange
@@ -71,16 +71,21 @@ public final class NetworkDiscovery {
             copyDescription: nil
         )
 
-        let callback: SCDynamicStoreCallBack = { _, keys, info in
+        let callback: SCDynamicStoreCallBack = { store, keys, info in
             guard let info = info else { return }
             let instance = Unmanaged<NetworkDiscovery>.fromOpaque(info).takeUnretainedValue()
             let links = Set((keys as? [String] ?? []).compactMap { key -> String? in
                 guard key.hasSuffix("/AirPort") || key.hasSuffix("/Link") else { return nil }
                 return key.split(separator: "/").dropLast().last.map(String.init)
             })
+            let changes = links.map { link -> (String, Bool?) in
+                let key = "State:/Network/Interface/\(link)/Link" as CFString
+                let state = SCDynamicStoreCopyValue(store, key) as? [String: Any]
+                return (link, state?["Active"] as? Bool)
+            }
             DispatchQueue.main.async {
                 instance.invalidate()
-                for link in links { instance.onLinkChangeHandler?(link) }
+                for (link, active) in changes { instance.onLinkChangeHandler?(link, active) }
                 instance.debounceWorkItem?.cancel()
                 let work = DispatchWorkItem { [weak instance] in
                     instance?.onChangeHandler?()

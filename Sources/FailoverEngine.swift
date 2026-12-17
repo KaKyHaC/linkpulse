@@ -116,7 +116,6 @@ public final class FailoverEngine: ObservableObject {
         if value {
             speedTask?.cancel()
         } else {
-            discardConnections(channels.filter { $0.isAnonymousWiFi })
             discovery.invalidate()
             if let until = lockUntil, until <= Date() { setMode(.auto) }
             checkBackups()
@@ -200,7 +199,7 @@ public final class FailoverEngine: ObservableObject {
         refreshUsage()
         notifier.requestAuthorizationIfNeeded()
 
-        discovery.startWatching(onLinkChange: { [weak self] interface in
+        discovery.startWatching(onLinkChange: { [weak self] interface, active in
             guard let self = self else { return }
             // A second change can arrive while measuring a newly discovered interface.
             if self.isCycleInFlight && !self.channels.contains(where: { $0.interfaceName == interface }) {
@@ -208,7 +207,7 @@ public final class FailoverEngine: ObservableObject {
             }
             guard self.channels.contains(where: { $0.kind == .wifi && $0.interfaceName == interface }) else { return }
             let ssid = NetworkDiscovery.visibleSSID(interface)
-            self.wifiLinkChanged(interface, ssid: ssid)
+            self.wifiLinkChanged(interface, ssid: ssid, active: active)
         }) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
@@ -372,9 +371,11 @@ public final class FailoverEngine: ObservableObject {
     }
 
     // Run before the debounced discovery so a pending download cannot contaminate the next link.
-    func wifiLinkChanged(_ interface: String, ssid: String?) {
+    func wifiLinkChanged(_ interface: String, ssid: String?, active: Bool? = nil) {
         guard let ch = channels.first(where: { $0.interfaceName == interface && $0.kind == .wifi }) else { return }
-        if let name = ssid, !name.isEmpty, name != "<redacted>", name == ch.ssid { return }
+        let visible = ssid.flatMap { !$0.isEmpty && $0 != "<redacted>" ? $0 : nil }
+        let knownChange = visible != nil && ch.ssid != nil && visible != ch.ssid
+        guard active == false || knownChange else { return }
         networkChanged = true
         discardConnections([ch])
     }

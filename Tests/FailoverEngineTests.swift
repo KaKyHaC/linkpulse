@@ -666,6 +666,10 @@ private func testMonitoring(_ store: SettingsStore) async {
     expect(anonymousKey != nil && anonymousKey == engine.activeChannel?.historyID &&
            engine.activeChannel?.speedMbps == 20, "anonymous history remains stable during normal probes")
     engine.wifiLinkChanged("en0", ssid: nil)
+    engine.wifiLinkChanged("en0", ssid: nil, active: true)
+    expect(engine.activeChannel?.historyID == anonymousKey && engine.activeChannel?.speedMbps == 20,
+           "ordinary Wi-Fi events preserve hidden network measurements")
+    engine.wifiLinkChanged("en0", ssid: nil, active: false)
     await engine.runProbeCycle(forceSpeedtest: false)
     expect(engine.activeChannel?.historyID != anonymousKey && engine.activeChannel?.speedMbps == nil &&
            engine.activeChannel?.history.count == 1 && engine.activeChannel?.speedHistory.isEmpty == true,
@@ -688,7 +692,7 @@ private func testMonitoring(_ store: SettingsStore) async {
     let beforeWake = engine.activeChannel?.historyID
     engine.setSleeping(false)
     try? await Task.sleep(nanoseconds: 100_000_000)
-    expect(engine.activeChannel != nil && beforeWake != engine.activeChannel?.historyID, "hidden Wi-Fi starts a new session after sleep")
+    expect(engine.activeChannel != nil && beforeWake == engine.activeChannel?.historyID, "hidden Wi-Fi history survives sleep without disconnect")
     engine.stop()
 
     let pair = FailoverEngine(store: store, prober: SimulatedProber()) {
