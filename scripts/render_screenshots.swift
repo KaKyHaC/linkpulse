@@ -19,9 +19,10 @@ struct ScreenshotRenderer {
         let scoreValues = [88, 90, 91, 89, 85, 78, 65, 52, 58, 72, 84, 89, 92, 93, 91, 90, 92, 94, 93, 95, 94, 92, 93, 94]
         let pingValues: [Double] = [18, 17, 16, 19, 24, 38, 62, 85, 71, 42, 22, 18, 16, 15, 17, 18, 16, 15, 16, 15, 16, 17, 16, 16]
 
-        let wifiHistory: [ProbeSample] = (0..<scoreValues.count).map { idx in
+        let demoInterval = 900 / (scoreValues.count - 1)
+        let wifiHistory: [ProbeSample] = scoreValues.indices.map { idx in
             ProbeSample(
-                timestamp: now.addingTimeInterval(TimeInterval((idx - scoreValues.count) * 5)),
+                timestamp: now.addingTimeInterval(TimeInterval((idx - scoreValues.count + 1) * demoInterval)),
                 avgPingMs: pingValues[idx],
                 jitterMs: 2.4,
                 packetLossPct: 0.0,
@@ -121,7 +122,7 @@ struct ScreenshotRenderer {
             homeWiFiSSID: "Home_WiFi",
             speedtestIntervalSec: 120,
             speedtestSizeKB: 512,
-            pingIntervalSec: 5,
+            pingIntervalSec: demoInterval,
             pingPacketCount: 4,
             pingTargetHost: "1.1.1.1",
             adaptiveBackupProbing: true,
@@ -146,6 +147,14 @@ struct ScreenshotRenderer {
         renderTab(.settings, engine: engine, to: "\(outDir)/settings.png")
         renderTab(.guide, engine: engine, to: "\(outDir)/guide.png")
         if CommandLine.arguments.contains("--stress") {
+            let sample = wifiHistory.map { ChartPoint(timestamp: $0.timestamp, value: Double($0.score)) }
+            let previews = VStack(spacing: 16) {
+                ForEach([300, 900, 3600, 86400], id: \.self) { period in
+                    SparklineView(points: sample, isLowerBetter: false, unitSuffix: "",
+                                  fixedBounds: (0, 100), period: period, end: now, sampleInterval: Double(demoInterval))
+                }
+            }.padding(20).frame(width: 392, height: 568).background(Color(NSColor.windowBackgroundColor))
+            render(previews, size: NSSize(width: 392, height: 568), to: "\(outDir)/chart-periods.png")
             var uk = demoSettings
             uk.language = .uk
             let alternate = FailoverEngine(demoChannels: [wifiChannel, iphoneChannel, androidChannel],
@@ -193,6 +202,11 @@ struct ScreenshotRenderer {
         .preferredColorScheme(.dark)
         .environment(\.displayScale, 2)
 
+        render(root, size: size, to: path)
+    }
+
+    @MainActor
+    static func render<V: View>(_ root: V, size: NSSize, to path: String) {
         let hosting = NSHostingView(rootView: root)
         hosting.frame = NSRect(origin: .zero, size: size)
         hosting.appearance = NSAppearance(named: .darkAqua)

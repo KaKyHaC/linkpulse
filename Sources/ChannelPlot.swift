@@ -78,29 +78,34 @@ struct ChannelPlot: View {
     @State private var period = 900
     @State private var archive = PlotHistory()
     private var l: L10n { engine.l10n }
-    private var cutoff: Date { Date().addingTimeInterval(-Double(period)) }
+    @State private var loadedSince: Date?
+    @State private var refreshedAt: Date?
 
-    private var points: [ChartPoint] {
-        let start = cutoff
+    private func points(since start: Date) -> [ChartPoint] {
         if metric == .speed {
             let boundary = ch.speedHistory.first?.timestamp ?? .distantFuture
             return archive.speeds.filter { $0.timestamp >= start && $0.timestamp < boundary }
                 + ch.speedHistory.filter { $0.timestamp >= start }
         }
         let boundary = ch.history.first?.timestamp ?? .distantFuture
-        let probes = archive.probes.filter { $0.timestamp >= start && $0.timestamp < boundary }
-            + ch.history.filter { $0.timestamp >= start }
-        return probes.compactMap { sample in
+        var result = [ChartPoint]()
+        result.reserveCapacity(archive.probes.count + ch.history.count)
+        func append(_ sample: ProbeSample) {
             let value: Double?
             switch metric {
             case .score: value = Double(sample.score)
             case .ping: value = sample.avgPingMs
             case .jitter: value = sample.jitterMs
             case .loss: value = sample.avgPingMs == nil && sample.httpOK ? nil : sample.packetLossPct
-            case .speed: return nil
+            case .speed: return
             }
-            return value.map { ChartPoint(id: sample.id, timestamp: sample.timestamp, value: $0) }
+            if let value = value {
+                result.append(ChartPoint(id: sample.id, timestamp: sample.timestamp, value: value))
+            }
         }
+        for sample in archive.probes where sample.timestamp >= start && sample.timestamp < boundary { append(sample) }
+        for sample in ch.history where sample.timestamp >= start { append(sample) }
+        return result
     }
 
     private var unit: String {
@@ -113,7 +118,10 @@ struct ChannelPlot: View {
     }
 
     var body: some View {
-        let samples = points
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-Double(period))
+        let samples = points(since: cutoff)
+        let interval = metric == .speed ? engine.settings.speedtestIntervalSec : engine.settings.pingIntervalSec
         let state = engine.speedStates[ch.historyID] ?? SpeedTestState()
         VStack(spacing: 6) {
             HStack(spacing: 5) {
@@ -130,7 +138,8 @@ struct ChannelPlot: View {
                 unitSuffix: unit, isSpeedUnit: metric == .speed,
                 fallbackColor: HealthColor.swiftUIColor(score: ch.score, status: ch.status),
                 fixedBounds: metric == .score ? (0, 100) : nil, l10n: l, fractional: metric == .jitter,
-                emptyLabel: metric == .speed ? l.t("No speed tests in this period", "За цей час немає тестів швидкості") : nil)
+                emptyLabel: metric == .speed ? l.t("No speed tests in this period", "За цей час немає тестів швидкості") : nil,
+                period: period, end: now, sampleInterval: Double(interval))
                 .id(metric.rawValue + String(period))
             if metric == .speed {
                 HStack {
@@ -164,12 +173,19 @@ struct ChannelPlot: View {
             }.foregroundColor(.secondary)
         }
         .font(.system(size: 10.5))
-        .task(id: "\(period)-\(Int(Date().timeIntervalSince1970 / 300))") {
-            let result = await engine.past(ch.historyID, since: cutoff)
-            if !Task.isCancelled { archive = result }
+        .task(id: "\(period)-\(Int(now.timeIntervalSince1970 / 300))") {
+            // Reload the full range only when expanding beyond cached history.
+            let since = (loadedSince ?? .distantFuture) <= cutoff ? max(cutoff, refreshedAt ?? cutoff) : cutoff
+            let result = await engine.past(ch.historyID, since: since)
+            guard !Task.isCancelled else { return }
+            archive = PlotHistory(
+                probes: archive.probes.filter { $0.timestamp >= cutoff && $0.timestamp < since } + result.probes,
+                speeds: archive.speeds.filter { $0.timestamp >= cutoff && $0.timestamp < since } + result.speeds)
+            loadedSince = cutoff
+            refreshedAt = now
         }
         .onChange(of: metric) { selection in
-            Diagnostics.shared.log("chart \(selection.rawValue) points \(points.count)")
+            Diagnostics.shared.log("chart \(selection.rawValue) points \(samples.count)")
         }
     }
 }

@@ -116,6 +116,7 @@ public final class FailoverEngine: ObservableObject {
         if value {
             speedTask?.cancel()
         } else {
+            discardConnections(channels.filter { $0.isAnonymousWiFi })
             discovery.invalidate()
             if let until = lockUntil, until <= Date() { setMode(.auto) }
             checkBackups()
@@ -129,7 +130,7 @@ public final class FailoverEngine: ObservableObject {
     @Published var previousCrash: Bool?
     @Published private(set) var historyRevision = 0
     private var archive: TelemetryStore?
-    private var manualIdentity: [String?]?
+    private var manualIdentity: UUID?
 
     func clearHistory() {
         archive?.clear()
@@ -149,7 +150,7 @@ public final class FailoverEngine: ObservableObject {
 
     func testSpeed(_ channel: NetworkChannel) {
         guard !isRunningSpeedtest, !isSwitching, !sleeping, !stopped else { return }
-        manualIdentity = channel.identity
+        manualIdentity = channel.connectionID
         runSpeedtestNow()
     }
     private var lastSwitchAttemptFailed: Date?
@@ -199,7 +200,16 @@ public final class FailoverEngine: ObservableObject {
         refreshUsage()
         notifier.requestAuthorizationIfNeeded()
 
-        discovery.startWatching { [weak self] in
+        discovery.startWatching(onLinkChange: { [weak self] interface in
+            guard let self = self else { return }
+            // A second change can arrive while measuring a newly discovered interface.
+            if self.isCycleInFlight && !self.channels.contains(where: { $0.interfaceName == interface }) {
+                self.networkChanged = true
+            }
+            guard self.channels.contains(where: { $0.kind == .wifi && $0.interfaceName == interface }) else { return }
+            let ssid = NetworkDiscovery.visibleSSID(interface)
+            self.wifiLinkChanged(interface, ssid: ssid)
+        }) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.networkChanged = true
@@ -350,6 +360,25 @@ public final class FailoverEngine: ObservableObject {
         }
     }
 
+    private func discardConnections(_ removed: [NetworkChannel]) {
+        guard !removed.isEmpty else { return }
+        let ids = Set(removed.map(\.connectionID))
+        channels.removeAll { ids.contains($0.connectionID) }
+        for ch in removed {
+            speedStates.removeValue(forKey: ch.historyID)
+            lastHealthProbeAtByIface.removeValue(forKey: ch.interfaceName)
+        }
+        resetStreaks()
+    }
+
+    // Run before the debounced discovery so a pending download cannot contaminate the next link.
+    func wifiLinkChanged(_ interface: String, ssid: String?) {
+        guard let ch = channels.first(where: { $0.interfaceName == interface && $0.kind == .wifi }) else { return }
+        if let name = ssid, !name.isEmpty, name != "<redacted>", name == ch.ssid { return }
+        networkChanged = true
+        discardConnections([ch])
+    }
+
     // MARK: - Probe & Decision Cycle
 
     public func runProbeCycle(forceSpeedtest: Bool) async {
@@ -373,14 +402,14 @@ public final class FailoverEngine: ObservableObject {
         var seen = Set<String>()
         let discovered = await discover().filter { seen.insert($0.interfaceName).inserted }
 
-        guard !stopped, !sleeping, !Task.isCancelled else { return }
+        guard !stopped, !sleeping, !Task.isCancelled, !networkChanged else { return }
         let now = Date()
         let previousByIface = Dictionary(channels.compactMap { ch -> (String, NetworkChannel)? in
             guard discovered.contains(where: { ch.matches($0) }) else { return nil }
             return (ch.interfaceName, ch)
         }, uniquingKeysWith: { first, _ in first })
-        if previousByIface.count != channels.count ||
-            activeChannel?.interfaceName != discovered.first(where: { $0.isPrimaryDefaultRoute })?.interfaceName {
+        discardConnections(channels.filter { previousByIface[$0.interfaceName] == nil })
+        if activeChannel?.interfaceName != discovered.first(where: { $0.isPrimaryDefaultRoute })?.interfaceName {
             resetStreaks()
         }
 
@@ -504,7 +533,9 @@ public final class FailoverEngine: ObservableObject {
                         speedMbps: speedMbps,
                         lastSpeedTestAt: lastSpeedAt,
                         lastProbeAt: completedAt,
-                        history: history
+                        history: history,
+                        speedHistory: recent?.speedHistory ?? [],
+                        connectionID: recent?.connectionID ?? UUID()
                     )
                 )
             } else if var carried = channels.first(where: { $0.matches(item) }) {
@@ -515,11 +546,6 @@ public final class FailoverEngine: ObservableObject {
             }
         }
 
-        for i in updatedChannels.indices {
-            if let current = channels.first(where: { $0.identity == updatedChannels[i].identity }) {
-                updatedChannels[i].speedHistory = current.speedHistory
-            }
-        }
         self.channels = updatedChannels
         if settings.saveHistory {
             archive?.append(updatedChannels.compactMap { ch in
@@ -615,7 +641,7 @@ public final class FailoverEngine: ObservableObject {
             var state = states[key] ?? SpeedTestState()
             let old = state
             let interval = settings.speedtestIntervalSec * (ch.isActive ? 1 : multiplier)
-            if manual && selected != nil && selected != ch.identity { continue }
+            if manual && selected != nil && selected != ch.connectionID { continue }
             if let attempt = state.lastAttempt, state.failures == 0 || state.failures == 3,
                let next = state.next {
                 state.next = min(next, attempt.addingTimeInterval(Double(interval)))
@@ -669,16 +695,16 @@ public final class FailoverEngine: ObservableObject {
         let used = max(0, testBytes[target.policyKey] ?? 0)
         testBytes[target.policyKey] = min(Int.max - bytes, used) + bytes
         settingsStore.defaults.set(testBytes, forKey: "testBytes")
-        let index = channels.firstIndex { $0.identity == target.identity }
+        guard let i = channels.firstIndex(where: { $0.connectionID == target.connectionID }) else { return }
         let speed = Metric.valid(result.speedMbps).flatMap { $0 > 0 ? $0 : nil }
         let now = Date()
         var state = speedStates[target.historyID] ?? SpeedTestState()
-        let error = result.failure ?? (speed == nil || index == nil ? SpeedFailure.invalid : nil)
+        let error = result.failure ?? (speed == nil ? SpeedFailure.invalid : nil)
         state.finish(error: error, now: now, manual: manual,
                      interval: settings.speedtestIntervalSec * (target.isActive ? 1 : multiplier))
         speedStates[target.historyID] = state
         Diagnostics.shared.log("speed result \(state.phase) bytes \(bytes)")
-        guard error == nil, let speed = speed, let i = index else { return }
+        guard error == nil, let speed = speed else { return }
         var channel = channels[i]
         if settings.saveHistory { archive?.append([(channel.historyID, now, nil, speed)]) }
         channel.speedHistory.append(ChartPoint(timestamp: now, value: speed))

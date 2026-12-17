@@ -105,9 +105,11 @@ public struct NetworkChannel: Identifiable, Equatable {
     public var history: [ProbeSample]
     public var speedHistory: [ChartPoint] = []
 
-    var identity: [String?] { [interfaceName, ipAddress, serviceName, gateway, ssid] }
+    // A return to the same SSID must not accept a download from an older connection.
+    var connectionID = UUID()
     func matches(_ item: DiscoveredInterface) -> Bool {
-        identity == [item.interfaceName, item.ipAddress, item.serviceName, item.gateway, item.ssid]
+        kind == item.kind && interfaceName == item.interfaceName && ipAddress == item.ipAddress &&
+            serviceName == item.serviceName && gateway == item.gateway && ssid == item.ssid
     }
 
     public var displayName: String {

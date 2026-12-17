@@ -26,6 +26,7 @@ public struct DiscoveredInterface: Equatable {
 public final class NetworkDiscovery {
     private var dynamicStore: SCDynamicStore?
     private var runLoopSource: CFRunLoopSource?
+    private var onLinkChangeHandler: ((String) -> Void)?
     private var onChangeHandler: (() -> Void)?
     private var debounceWorkItem: DispatchWorkItem?
     private var cachedServices: [NetworkServiceEntry] = []
@@ -57,8 +58,9 @@ public final class NetworkDiscovery {
         stopWatching()
     }
 
-    public func startWatching(onChange: @escaping () -> Void) {
+    public func startWatching(onLinkChange: @escaping (String) -> Void = { _ in }, onChange: @escaping () -> Void) {
         stopWatching()
+        self.onLinkChangeHandler = onLinkChange
         self.onChangeHandler = onChange
 
         var context = SCDynamicStoreContext(
@@ -69,11 +71,16 @@ public final class NetworkDiscovery {
             copyDescription: nil
         )
 
-        let callback: SCDynamicStoreCallBack = { _, _, info in
+        let callback: SCDynamicStoreCallBack = { _, keys, info in
             guard let info = info else { return }
             let instance = Unmanaged<NetworkDiscovery>.fromOpaque(info).takeUnretainedValue()
+            let links = Set((keys as? [String] ?? []).compactMap { key -> String? in
+                guard key.hasSuffix("/AirPort") || key.hasSuffix("/Link") else { return nil }
+                return key.split(separator: "/").dropLast().last.map(String.init)
+            })
             DispatchQueue.main.async {
                 instance.invalidate()
+                for link in links { instance.onLinkChangeHandler?(link) }
                 instance.debounceWorkItem?.cancel()
                 let work = DispatchWorkItem { [weak instance] in
                     instance?.onChangeHandler?()
@@ -91,6 +98,7 @@ public final class NetworkDiscovery {
             "State:/Network/Global/IPv4",
             "State:/Network/Interface/.*/IPv4",
             "State:/Network/Interface/.*/AirPort",
+            "State:/Network/Interface/.*/Link",
             "Setup:/Network/Service/.*"
         ] as CFArray
 
@@ -111,6 +119,7 @@ public final class NetworkDiscovery {
         }
         dynamicStore = nil
         onChangeHandler = nil
+        onLinkChangeHandler = nil
     }
 
     @MainActor
@@ -250,11 +259,14 @@ public final class NetworkDiscovery {
         return primary
     }
 
+    static func visibleSSID(_ interface: String) -> String? {
+        guard let ssid = CWWiFiClient.shared().interface(withName: interface)?.ssid(),
+              !ssid.isEmpty, ssid != "<redacted>" else { return nil }
+        return ssid
+    }
+
     public static func currentWiFiSSID(interface: String) async -> String? {
-        if let cwSSID = CWWiFiClient.shared().interface(withName: interface)?.ssid(),
-           !cwSSID.isEmpty {
-            return cwSSID
-        }
+        if let ssid = visibleSSID(interface) { return ssid }
         // On macOS 14+, networksetup -getairportnetwork fails/returns redacted without Location Services.
         // Avoid spawning an unnecessary process every cycle on macOS 14+.
         if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 14 {

@@ -8,8 +8,13 @@ struct PlotHistory {
 }
 
 extension NetworkChannel {
+    var isAnonymousWiFi: Bool {
+        kind == .wifi && (ssid?.isEmpty != false || ssid == "<redacted>")
+    }
+
     var historyID: String {
-        let source = kind == .wifi && ssid == nil ? policyKey + "|" + (gateway ?? ipAddress) : policyKey
+        // Private IP and gateway addresses are routinely reused across unrelated Wi-Fi networks.
+        let source = isAnonymousWiFi ? "wifi-session:" + connectionID.uuidString : policyKey
         return SHA256.hash(data: Data(source.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
@@ -105,11 +110,12 @@ final class TelemetryStore {
                 sqlite3_bind_text(statement, 1, key, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
                 sqlite3_bind_double(statement, 2, max(since.timeIntervalSince1970, Date().timeIntervalSince1970 - 86400))
                 sqlite3_bind_double(statement, 3, Date().timeIntervalSince1970)
+                let decoder = JSONDecoder()
                 while sqlite3_step(statement) == SQLITE_ROW {
                     let date = Date(timeIntervalSince1970: sqlite3_column_double(statement, 0))
                     if let bytes = sqlite3_column_blob(statement, 1) {
                         let size = Int(sqlite3_column_bytes(statement, 1))
-                        guard size <= 4096, let sample = try? JSONDecoder().decode(ProbeSample.self, from: Data(bytes: bytes, count: size)),
+                        guard size <= 4096, let sample = try? decoder.decode(ProbeSample.self, from: Data(bytes: bytes, count: size)),
                               sample.timestamp == date || abs(sample.timestamp.timeIntervalSince(date)) < 0.001 else { continue }
                         history.probes.append(sample)
                     } else if let value = Metric.valid(sqlite3_column_double(statement, 2)), value > 0 {

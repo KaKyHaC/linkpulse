@@ -536,10 +536,38 @@ for bad in ["nan","inf","-inf","-1","1e300"] {
     expect(InterfaceProber.parseCurlTrace("200 \(bad)").ttfbMs == nil, "reject invalid timing \(bad)")
 }
 let weird: [Double] = [.nan, -.infinity, .infinity, 1e300, -1, 0.42]
-let cleaned = SparklineView.clean(weird.map { ChartPoint(timestamp: now, value: $0) })
+let cleaned = SparklineView(points: weird.map { ChartPoint(timestamp: now, value: $0) }, isLowerBetter: true, end: now).points
 expect(cleaned.count == 1 && cleaned.first?.value == 0.42, "plot excludes invalid values without losing fractional jitter")
 let dense = (0..<30000).map { ChartPoint(timestamp: now.addingTimeInterval(Double($0)), value: $0 == 777 ? 1000 : 2) }
-let compressed = SparklineView.clean(dense)
+let dayPlot = SparklineView(points: dense, isLowerBetter: true, period: 86400, end: now.addingTimeInterval(30000))
+let compressed = dayPlot.points
+expect(compressed.first == dense.first && compressed.last == dense.last &&
+    zip(compressed, compressed.dropFirst()).allSatisfy { $0.timestamp < $1.timestamp }, "ordered endpoints without duplicate extrema")
+expect(abs(dayPlot.average - (2 + 998.0 / 30000)) < 0.000001, "average uses all valid raw samples")
+let recent = ChartPoint(timestamp: now.addingTimeInterval(-120), value: 12)
+let latest = ChartPoint(timestamp: now, value: 16)
+for (period, divisions) in [(300,5), (900,5), (3600,4), (86400,4)] {
+    let first = ChartPoint(timestamp: now.addingTimeInterval(-Double(period)), value: 5)
+    let outside = ChartPoint(timestamp: first.timestamp.addingTimeInterval(-1), value: 900)
+    let future = ChartPoint(timestamp: now.addingTimeInterval(1), value: 900)
+    let plot = SparklineView(points: [latest, recent, outside, future, first], isLowerBetter: false, period: period, end: now)
+    let range = plot.window
+    expect(plot.points == [first, recent, latest] && plot.average == 11, "inclusive window and clean statistics \(period)")
+    expect(range.fraction(first.timestamp) == 0 && range.fraction(now) == 1 &&
+        abs(range.fraction(recent.timestamp) - (1 - 120.0 / Double(period))) < 0.000001, "real time scale \(period)")
+    expect(range.divisions == divisions && range.label(divisions, L10n(lang: .en)) == "Now", "time grid \(period)")
+    expect(plot.startsSegment(2), "large sample gap breaks line \(period)")
+}
+let sparsePlot = SparklineView(points: [recent, latest], isLowerBetter: false, isSpeedUnit: true, end: now, sampleInterval: 120)
+expect(!sparsePlot.startsSegment(1), "normal speed test interval connects points")
+let smoothPlot = SparklineView(points: (0..<5).map {
+    ChartPoint(timestamp: now.addingTimeInterval(Double($0 - 4)), value: Double($0))
+}, isLowerBetter: true, end: now)
+let tracePoints = [CGPoint(x: 0, y: 1), CGPoint(x: 1, y: 2), CGPoint(x: 2, y: 90), CGPoint(x: 3, y: 4), CGPoint(x: 4, y: 4)]
+expect(smoothPlot.tangent(tracePoints, at: 2) == 0 && smoothPlot.tangent(tracePoints, at: 3) == 0 &&
+       (0...2).contains(smoothPlot.tangent(tracePoints, at: 1)), "smooth line preserves extrema and flat measurements")
+let flat = Array(repeating: latest, count: 2000)
+expect(SparklineView(points: flat, isLowerBetter: true, end: now).points.count <= 4, "coincident end timestamps have bounded cost")
 expect(compressed.count <= 360 && compressed.contains { $0.value == 1000 }, "24h plot preserves spikes within render budget")
 var retry = SpeedTestState()
 for delay in [30,60,300] {
@@ -586,7 +614,7 @@ private func testMonitoring(_ store: SettingsStore) async {
     var settings = AppSettings.default
     settings.speedtestIntervalSec = 0
     store.saveSettings(settings)
-    var name = "Network A"
+    var name: String? = "Network A"
     let engine = FailoverEngine(store: store, prober: SimulatedProber()) {
         [DiscoveredInterface(interfaceName: "en0", serviceName: "Wi-Fi", hardwarePort: "Wi-Fi",
             ipAddress: "192.168.1.2", gateway: "192.168.1.1", ssid: name, kind: .wifi, isPrimaryDefaultRoute: true)]
@@ -597,6 +625,7 @@ private func testMonitoring(_ store: SettingsStore) async {
     expect(engine.isRunningSpeedtest && !engine.isProbing, "manual speed test runs outside health cycle")
     await engine.runProbeCycle(forceSpeedtest: false)
     expect(engine.isRunningSpeedtest && engine.activeChannel?.history.count == 3, "health cycles continue while downloading")
+    let keyA = engine.activeChannel?.historyID
     name = "Network B"
     await engine.runProbeCycle(forceSpeedtest: false)
     expect(engine.activeChannel?.history.count == 1, "SSID change resets history on same device")
@@ -613,6 +642,53 @@ private func testMonitoring(_ store: SettingsStore) async {
     engine.setSleeping(false)
     try? await Task.sleep(nanoseconds: 100_000_000)
     expect(engine.activeChannel?.history.count == (samples ?? 0) + 1, "wake refreshes connections")
+    let keyB = engine.activeChannel?.historyID
+    expect(keyA != keyB, "different SSIDs on identical subnets have separate archives")
+    engine.wifiLinkChanged("en0", ssid: name)
+    expect(engine.activeChannel?.speedMbps == 20, "same visible SSID preserves measurements")
+    await engine.runProbeCycle(forceSpeedtest: true)
+    name = "Network A"
+    engine.wifiLinkChanged("en0", ssid: name)
+    expect(engine.activeChannel == nil, "old Wi-Fi disappears before debounced discovery")
+    await engine.runProbeCycle(forceSpeedtest: false)
+    expect(engine.activeChannel?.historyID == keyA && engine.activeChannel?.lastSpeedTestAt == nil &&
+           engine.activeChannel?.speedHistory.isEmpty == true, "return to A starts fresh with A archive only")
+    name = "Network B"
+    await engine.runProbeCycle(forceSpeedtest: false)
+    try? await Task.sleep(nanoseconds: 500_000_000)
+    expect(engine.activeChannel?.speedMbps == nil && engine.activeChannel?.speedHistory.isEmpty == true &&
+           keyB.flatMap { engine.speedStates[$0] }?.lastAttempt == nil, "B to A to B rejects late result from first B session")
+    name = nil
+    await engine.runProbeCycle(forceSpeedtest: true)
+    try? await Task.sleep(nanoseconds: 500_000_000)
+    let anonymousKey = engine.activeChannel?.historyID
+    await engine.runProbeCycle(forceSpeedtest: false)
+    expect(anonymousKey != nil && anonymousKey == engine.activeChannel?.historyID &&
+           engine.activeChannel?.speedMbps == 20, "anonymous history remains stable during normal probes")
+    engine.wifiLinkChanged("en0", ssid: nil)
+    await engine.runProbeCycle(forceSpeedtest: false)
+    expect(engine.activeChannel?.historyID != anonymousKey && engine.activeChannel?.speedMbps == nil &&
+           engine.activeChannel?.history.count == 1 && engine.activeChannel?.speedHistory.isEmpty == true,
+           "hidden SSIDs sharing IP and gateway are isolated after link change")
+    if let a = keyA, let b = keyB, let first = anonymousKey, let second = engine.activeChannel?.historyID,
+       let probe = engine.activeChannel?.history.last {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = TelemetryStore(directory: dir)
+        archive.append([(a, probe.timestamp, probe, nil), (a, probe.timestamp, nil, 21),
+                        (first, probe.timestamp, probe, nil), (first, probe.timestamp, nil, 42)])
+        let restored = await archive.read(a, since: .distantPast)
+        let other = await archive.read(b, since: .distantPast)
+        let hidden = await archive.read(second, since: .distantPast)
+        expect(restored.probes.count == 1 && restored.speeds.first?.value == 21, "returning SSID can read its own SQLite samples")
+        expect(other.probes.isEmpty && other.speeds.isEmpty, "other SSID cannot see A probes or speeds in SQLite")
+        expect(hidden.probes.isEmpty && hidden.speeds.isEmpty, "anonymous link cannot inherit prior SQLite samples")
+    } else { expect(false, "Wi-Fi session keys available for archive test") }
+    engine.setSleeping(true)
+    let beforeWake = engine.activeChannel?.historyID
+    engine.setSleeping(false)
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    expect(engine.activeChannel != nil && beforeWake != engine.activeChannel?.historyID, "hidden Wi-Fi starts a new session after sleep")
     engine.stop()
 
     let pair = FailoverEngine(store: store, prober: SimulatedProber()) {

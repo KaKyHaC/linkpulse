@@ -73,13 +73,13 @@ Low Power Mode reduces the ping count and suppresses scheduled speed tests. Inbo
 
 ---
 
-## Charts and diagnostics in 1.1.1
+## Charts and diagnostics
 
-Select a chart period of 5 minutes, 15 minutes, 1 hour or 24 hours. Speed shows the first measured value immediately. **Test now** on Speed runs a manual download on the active connection only. The lightning button tests all connections. Both manual actions bypass scheduled test limits. Failed automatic tests are eligible for retries after 30 and 60 seconds, subject to health checks, power and traffic limits.
+Select a chart period of 5 minutes, 15 minutes, 1 hour or 24 hours. The horizontal axis spans the entire selected period and ends at **Now**. Vertical lines mark intervals of 1 minute, 3 minutes, 15 minutes or 6 hours respectively. Empty space indicates missing history. [Compare all four periods using the same samples](docs/screenshots/chart-periods.png). Speed shows the first measured value immediately. **Test now** on Speed runs a manual download on the active connection only. The lightning button tests all connections. Both manual actions bypass scheduled test limits. Failed automatic tests are eligible for retries after 30 and 60 seconds, subject to health checks, power and traffic limits.
 
 Click the score for details. **Measured** uses a current speed result. **Estimated** uses HTTPS timing, ping, loss and jitter when available. **Stale** indicates an expired or invalidated speed result. **Unavailable** indicates insufficient connectivity data. A missing or invalid jitter sample is omitted. The chart uses the standard deviation reported by ping.
 
-Settings → Diagnostics controls local chart history. LinkPulse keeps up to 24 hours of measurements in SQLite in Application Support/LinkPulse, using hashed connection identifiers. Clearing history also removes the current graph samples. Archived values never participate in routing decisions.
+Settings → Diagnostics controls local chart history. LinkPulse keeps up to 24 hours of measurements in SQLite in Application Support/LinkPulse, using hashed connection identifiers. Clearing history also removes the current graph samples. Wi-Fi history is grouped by SSID when available. When macOS hides the SSID, history is scoped to the current session and resets on a reported Wi-Fi link change, wake or restart. Archived values never participate in routing decisions.
 
 Local diagnostics rotate across three files of 1 MB each. After an unexpected exit, LinkPulse offers a report on the next launch. It includes recent events and, when available, a summary of the matching macOS crash report. Review and edit the report before opening a draft to d.v.barannik@gmail.com, or export it as text. LinkPulse never sends a report automatically.
 

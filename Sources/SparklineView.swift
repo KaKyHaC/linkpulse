@@ -42,7 +42,27 @@ private struct HoverTrackingOverlay: NSViewRepresentable {
     }
 }
 
+struct ChartWindow {
+    let end: Date
+    let seconds: Int
+    var start: Date { end.addingTimeInterval(-Double(seconds)) }
+    var divisions: Int { seconds < 3600 ? 5 : 4 }
+
+    func fraction(_ date: Date) -> Double {
+        date.timeIntervalSince(start) / Double(seconds)
+    }
+
+    func label(_ index: Int, _ l: L10n) -> String {
+        let ago = seconds * (divisions - index) / divisions
+        if ago == 0 { return l.t("Now", "Зараз") }
+        if ago % 3600 == 0 { return "−\(ago / 3600)" + l.t("h", " год") }
+        return "−\(ago / 60)" + l.t("m", " хв")
+    }
+}
+
 public struct SparklineView: View {
+    let window: ChartWindow
+    private let gap: TimeInterval
     public let points: [ChartPoint]
     public let isLowerBetter: Bool
     public let unitSuffix: String
@@ -50,7 +70,7 @@ public struct SparklineView: View {
     public let fallbackColor: Color
     public let fixedBounds: (min: Double, max: Double)?
     public let l10n: L10n
-    private let average: Double
+    let average: Double
     let fractional: Bool
     let emptyLabel: String?
 
@@ -69,11 +89,29 @@ public struct SparklineView: View {
         isSpeedUnit: Bool = false,
         fallbackColor: Color = .green,
         fixedBounds: (min: Double, max: Double)? = nil,
-        l10n: L10n = L10n(lang: .en), fractional: Bool = false, emptyLabel: String? = nil
+        l10n: L10n = L10n(lang: .en), fractional: Bool = false, emptyLabel: String? = nil,
+        period: Int = 900, end: Date = Date(), sampleInterval: TimeInterval = 5
     ) {
-        let valid = points.filter(Self.valid)
-        self.average = valid.isEmpty ? 0 : valid.reduce(0) { $0 + $1.value } / Double(valid.count)
-        self.points = Self.reducePoints(valid)
+        let range = ChartWindow(end: end, seconds: [300, 900, 3600, 86400].contains(period) ? period : 900)
+        self.window = range
+        let start = range.start
+        var valid = [ChartPoint]()
+        valid.reserveCapacity(points.count)
+        var sum = 0.0
+        var ordered = true
+        var previous = start
+        for point in points where point.timestamp >= start && point.timestamp <= end && Self.valid(point) {
+            if point.timestamp < previous { ordered = false }
+            previous = point.timestamp
+            sum += point.value
+            valid.append(point)
+        }
+        if !ordered { valid.sort { $0.timestamp < $1.timestamp } }
+        self.average = valid.isEmpty ? 0 : sum / Double(valid.count)
+        self.points = Self.reducePoints(valid, window: range)
+        // After compression adjacent extrema can be almost two time bins apart.
+        let resolution = valid.count > 360 ? Double(range.seconds) * 2 / 179 : 0
+        self.gap = max(resolution, max(30, sampleInterval * 3))
         self.fractional = fractional
         self.emptyLabel = emptyLabel
         self.isLowerBetter = isLowerBetter
@@ -84,27 +122,32 @@ public struct SparklineView: View {
         self.l10n = l10n
     }
 
-    static func clean(_ points: [ChartPoint]) -> [ChartPoint] {
-        reducePoints(points.filter(valid))
-    }
-
     private static func valid(_ point: ChartPoint) -> Bool {
         Metric.valid(point.value) != nil && abs(point.timestamp.timeIntervalSince1970) < 100_000_000_000
     }
 
-    private static func reducePoints(_ points: [ChartPoint]) -> [ChartPoint] {
-        let sorted = points.sorted { $0.timestamp < $1.timestamp }
+    private static func reducePoints(_ sorted: [ChartPoint], window: ChartWindow) -> [ChartPoint] {
         guard sorted.count > 360 else { return sorted }
-        var result: [ChartPoint] = []
-        let strideSize = (sorted.count + 178) / 179
-        for start in stride(from: 0, to: sorted.count, by: strideSize) {
-            let group = sorted[start..<min(sorted.count, start + strideSize)]
-            if let low = group.min(by: { $0.value < $1.value }),
-               let high = group.max(by: { $0.value < $1.value }) {
-                result += low.timestamp < high.timestamp ? [low, high] : [high, low]
+        // Keep the two extrema per horizontal bin, in time order, plus both endpoints.
+        var result = [sorted[0]]
+        result.reserveCapacity(360)
+        var start = 1
+        let last = sorted.count - 1
+        while start < last {
+            let bin = min(178, Int(window.fraction(sorted[start].timestamp) * 179))
+            let limit = window.start.addingTimeInterval(Double(bin + 1) * Double(window.seconds) / 179)
+            var low = start, high = start, next = start + 1
+            while next < last && (bin == 178 || sorted[next].timestamp < limit) {
+                if sorted[next].value < sorted[low].value { low = next }
+                if sorted[next].value >= sorted[high].value { high = next }
+                next += 1
             }
+            result.append(sorted[min(low, high)])
+            if low != high { result.append(sorted[max(low, high)]) }
+            start = next
         }
-        return [sorted[0]] + result + [sorted[sorted.count - 1]]
+        result.append(sorted[last])
+        return result
     }
 
     public var body: some View {
@@ -123,35 +166,37 @@ public struct SparklineView: View {
                 let midBound = (minBound + maxBound) / 2.0
                 let coords = normalizedPoints(in: plotSize, minV: minBound, maxV: maxBound)
 
-                if coords.count >= 2 {
+                if !coords.isEmpty {
                     HStack(spacing: 4) {
                         ZStack(alignment: .topLeading) {
-                            // 1. Dashed horizontal gridlines (top / mid / bottom)
                             gridLines(in: plotSize)
 
-                            // 2. Dashed average reference line
-                            let avgY = yPosition(for: avgVal, height: plotSize.height, minV: minBound, maxV: maxBound)
-                            Path { p in
-                                p.move(to: CGPoint(x: 0, y: avgY))
-                                p.addLine(to: CGPoint(x: plotSize.width, y: avgY))
-                            }
-                            .stroke(
-                                Color.secondary.opacity(0.45),
-                                style: StrokeStyle(lineWidth: 1, dash: [3, 3])
-                            )
-
-                            // 3. Soft multi-color gradient area fill
-                            fillPath(points: coords, size: plotSize)
-                                .fill(areaGradient)
-
-                            // 4. Multi-color gradient curve
-                            linePath(points: coords)
+                            if coords.count > 1 {
+                                let avgY = yPosition(for: avgVal, height: plotSize.height, minV: minBound, maxV: maxBound)
+                                Path { p in
+                                    for i in coords.indices {
+                                        let point = CGPoint(x: coords[i].x, y: avgY)
+                                        if startsSegment(i) { p.move(to: point) }
+                                        else { p.addLine(to: point) }
+                                    }
+                                }
                                 .stroke(
-                                    curveGradient,
-                                    style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+                                    Color.secondary.opacity(0.45),
+                                    style: StrokeStyle(lineWidth: 1, dash: [3, 3])
                                 )
 
-                            // 5. Latest point dot or hover crosshair
+                                trace(coords, baseline: plotSize.height)
+                                    .fill(areaGradient)
+
+                                trace(coords)
+                                    .stroke(
+                                        curveGradient,
+                                        style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+                                    )
+
+                            }
+                            markers(coords).fill(fallbackColor)
+
                             if let hx = hoverX,
                                let hovered = nearestPoint(forX: hx, coords: coords) {
                                 Path { p in
@@ -193,24 +238,34 @@ public struct SparklineView: View {
                         .frame(width: scaleWidth, height: plotSize.height)
                     }
                 } else {
+                    gridLines(in: plotSize)
                     HStack {
                         Spacer()
-                        if let point = points.first {
-                            Text(formatWithUnit(point.value) + " · " + Self.timeFormatter.string(from: point.timestamp))
-                                .font(.system(size: 14, weight: .medium, design: .monospaced))
-                        } else {
-                            Text(emptyLabel ?? l10n.collectingSamples)
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary)
-                        }
+                        Text(emptyLabel ?? l10n.collectingSamples)
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
                         Spacer()
                     }
                     .frame(maxHeight: .infinity)
                 }
             }
-            .frame(height: 80)
+            .frame(height: 76)
 
-            if points.count >= 2 {
+            GeometryReader { geo in
+                let width = max(10, geo.size.width - 38)
+                ForEach(0...window.divisions, id: \.self) { i in
+                    Text(window.label(i, l10n))
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .frame(width: 48, alignment: i == 0 ? .leading : .center)
+                        .position(x: i == 0 ? 24 : width * CGFloat(i) / CGFloat(window.divisions), y: 6)
+                }
+            }.frame(height: 12)
+
+            if points.count == 1, let point = points.first {
+                Text(formatWithUnit(point.value) + " · " + Self.timeFormatter.string(from: point.timestamp))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+            } else if points.count >= 2 {
                 HStack {
                     Text("\(l10n.chartMin): \(formatWithUnit(minVal))")
                     Spacer()
@@ -242,8 +297,12 @@ public struct SparklineView: View {
 
     private func gridLines(in size: CGSize) -> some View {
         Path { p in
-            for frac in [0.05, 0.5, 0.95] {
-                let y = size.height * CGFloat(frac)
+            for i in 0...window.divisions {
+                let x = size.width * CGFloat(i) / CGFloat(window.divisions)
+                p.move(to: CGPoint(x: x, y: 5))
+                p.addLine(to: CGPoint(x: x, y: size.height - 5))
+            }
+            for y in [5, size.height / 2, size.height - 5] {
                 p.move(to: CGPoint(x: 0, y: y))
                 p.addLine(to: CGPoint(x: size.width, y: y))
             }
@@ -270,14 +329,15 @@ public struct SparklineView: View {
 
     private func nearestPoint(forX x: CGFloat, coords: [CGPoint]) -> (sample: ChartPoint, coord: CGPoint)? {
         guard coords.count == points.count, !coords.isEmpty else { return nil }
-        var bestIdx = 0
-        var bestDist = abs(coords[0].x - x)
-        for i in 1..<coords.count {
-            let d = abs(coords[i].x - x)
-            if d < bestDist {
-                bestDist = d
-                bestIdx = i
-            }
+        var lo = 0, hi = coords.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if coords[mid].x < x { lo = mid + 1 } else { hi = mid }
+        }
+        let left = max(0, lo - 1), right = min(lo, coords.count - 1)
+        let bestIdx = abs(x - coords[left].x) < abs(x - coords[right].x) ? left : right
+        if lo == 0 || lo == coords.count || startsSegment(right) {
+            guard abs(x - coords[bestIdx].x) <= 6 else { return nil }
         }
         return (points[bestIdx], coords[bestIdx])
     }
@@ -290,39 +350,58 @@ public struct SparklineView: View {
     }
 
     private func normalizedPoints(in size: CGSize, minV: Double, maxV: Double) -> [CGPoint] {
-        guard points.count >= 2, size.width > 0, size.height > 0 else { return [] }
-        let start = points[0].timestamp
-        let duration = max(0.001, points[points.count - 1].timestamp.timeIntervalSince(start))
         return points.map { pt in
-            let x = size.width * CGFloat(pt.timestamp.timeIntervalSince(start) / duration)
+            let x = size.width * CGFloat(window.fraction(pt.timestamp))
             let y = yPosition(for: pt.value, height: size.height, minV: minV, maxV: maxV)
             return CGPoint(x: x, y: y)
         }
     }
 
-    private func linePath(points: [CGPoint]) -> Path {
+    func startsSegment(_ i: Int) -> Bool {
+        i == 0 || points[i].timestamp.timeIntervalSince(points[i - 1].timestamp) > gap
+    }
+
+    // Limit both Bezier controls to the interval between adjacent measurements.
+    // Flat sections and local extrema have horizontal tangents.
+    func tangent(_ coords: [CGPoint], at i: Int) -> CGFloat {
+        guard i > 0, i + 1 < coords.count, !startsSegment(i), !startsSegment(i + 1) else { return 0 }
+        let a = coords[i - 1], b = coords[i], c = coords[i + 1]
+        guard a.x < b.x, b.x < c.x else { return 0 }
+        let left = (b.y - a.y) / (b.x - a.x)
+        let right = (c.y - b.y) / (c.x - b.x)
+        guard left * right > 0 else { return 0 }
+        return 2 * left * right / (left + right)
+    }
+
+    private func trace(_ coords: [CGPoint], baseline: CGFloat? = nil) -> Path {
         var path = Path()
-        guard let first = points.first else { return path }
-        path.move(to: first)
-        for i in 1..<points.count {
-            let prev = points[i - 1]
-            let curr = points[i]
-            let midX = (prev.x + curr.x) / 2
-            path.addCurve(
-                to: curr,
-                control1: CGPoint(x: midX, y: prev.y),
-                control2: CGPoint(x: midX, y: curr.y)
-            )
+        var first = 0
+        for i in coords.indices {
+            if startsSegment(i) {
+                first = i
+                path.move(to: coords[i])
+            } else if isSpeedUnit || coords[i].x <= coords[i - 1].x {
+                path.addLine(to: coords[i])
+            } else {
+                let a = coords[i - 1], b = coords[i]
+                let dx = (b.x - a.x) / 3
+                path.addCurve(to: b,
+                    control1: CGPoint(x: a.x + dx, y: a.y + dx * tangent(coords, at: i - 1)),
+                    control2: CGPoint(x: b.x - dx, y: b.y - dx * tangent(coords, at: i)))
+            }
+            if let y = baseline, i == coords.count - 1 || startsSegment(i + 1) {
+                path.addLine(to: CGPoint(x: coords[i].x, y: y))
+                path.addLine(to: CGPoint(x: coords[first].x, y: y))
+                path.closeSubpath()
+            }
         }
         return path
     }
 
-    private func fillPath(points: [CGPoint], size: CGSize) -> Path {
-        var path = linePath(points: points)
-        if let last = points.last, let first = points.first {
-            path.addLine(to: CGPoint(x: last.x, y: size.height))
-            path.addLine(to: CGPoint(x: first.x, y: size.height))
-            path.closeSubpath()
+    private func markers(_ coords: [CGPoint]) -> Path {
+        var path = Path()
+        for i in coords.indices where isSpeedUnit || (startsSegment(i) && (i == coords.count - 1 || startsSegment(i + 1))) {
+            path.addEllipse(in: CGRect(x: coords[i].x - 2, y: coords[i].y - 2, width: 4, height: 4))
         }
         return path
     }
