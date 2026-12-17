@@ -1,5 +1,19 @@
 import SwiftUI
 
+struct ElapsedAttemptTime: View {
+    let date: Date
+    let l: L10n
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { context in
+            Text(ElapsedTime.format(since: date, now: context.date) + " " + l.t("ago", "тому"))
+                .monospacedDigit()
+                .help(date.formatted(date: .abbreviated, time: .standard))
+        }
+    }
+
+}
+
 extension ScoreConfidence {
     func label(_ l: L10n) -> String {
         switch self {
@@ -155,7 +169,7 @@ struct ChannelPlot: View {
                             Text(SpeedTestState(phase: .failed(error)).label(l)).foregroundColor(.orange)
                         }
                         if let attempt = state.lastAttempt {
-                            HStack { Text(l.t("Last attempt", "Остання спроба")); Text(attempt, style: .time) }
+                            HStack { Text(l.t("Last attempt", "Остання спроба")); ElapsedAttemptTime(date: attempt, l: l) }
                         }
                     }
                     Spacer()

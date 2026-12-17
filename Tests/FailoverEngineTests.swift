@@ -536,6 +536,9 @@ for bad in ["nan","inf","-inf","-1","1e300"] {
     expect(InterfaceProber.parseCurlTrace("200 \(bad)").ttfbMs == nil, "reject invalid timing \(bad)")
 }
 let weird: [Double] = [.nan, -.infinity, .infinity, 1e300, -1, 0.42]
+expect(ElapsedTime.format(since: now.addingTimeInterval(-65), now: now) == "01:05", "elapsed attempt minutes and seconds")
+expect(ElapsedTime.format(since: now.addingTimeInterval(-3661), now: now) == "1:01:01", "elapsed attempt includes hours")
+expect(ElapsedTime.format(since: now.addingTimeInterval(10), now: now) == "00:00", "future attempt clamps to zero")
 let cleaned = SparklineView(points: weird.map { ChartPoint(timestamp: now, value: $0) }, isLowerBetter: true, end: now).points
 expect(cleaned.count == 1 && cleaned.first?.value == 0.42, "plot excludes invalid values without losing fractional jitter")
 let dense = (0..<30000).map { ChartPoint(timestamp: now.addingTimeInterval(Double($0)), value: $0 == 777 ? 1000 : 2) }

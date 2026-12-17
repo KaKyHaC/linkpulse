@@ -269,7 +269,8 @@ public struct SparklineView: View {
                 HStack {
                     Text("\(l10n.chartMin): \(formatWithUnit(minVal))")
                     Spacer()
-                    Text("\(l10n.chartAvg): \(formatWithUnit(avgVal))")
+                    Text("┄ \(l10n.chartAvg): \(formatWithUnit(avgVal))")
+                        .help(l10n.t("Dashed line shows the average", "Пунктирна лінія показує середнє значення"))
                     Spacer()
                     Text("\(l10n.chartMax): \(formatWithUnit(maxVal))")
                 }

@@ -1,5 +1,17 @@
 import Foundation
 
+enum ElapsedTime {
+    static func format(since: Date, now: Date) -> String {
+        let elapsed = now.timeIntervalSince(since)
+        guard elapsed.isFinite, elapsed < Double(Int.max / 2) else { return "—" }
+        let seconds = Int(max(0, elapsed))
+        if seconds >= 3600 {
+            return String(format: "%lld:%02lld:%02lld", Int64(seconds / 3600), Int64((seconds / 60) % 60), Int64(seconds % 60))
+        }
+        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
 public enum ChannelKind: String, Codable, Equatable {
     case wifi
     case iphoneUSB
