@@ -98,6 +98,7 @@ public final class FailoverEngine: ObservableObject {
     private let notifier = NotificationManager()
 
     @Published public private(set) var isSwitching = false
+    @Published var panelVisible = false
     @Published public private(set) var lockUntil: Date?
     @Published public private(set) var testBytes: [String: Int] = [:]
     private var usageDay = Date.distantPast

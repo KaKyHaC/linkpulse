@@ -3,15 +3,25 @@ import SwiftUI
 struct ElapsedAttemptTime: View {
     let date: Date
     let l: L10n
+    @ObservedObject var engine: FailoverEngine
 
     var body: some View {
-        TimelineView(.periodic(from: Date(), by: 1)) { context in
-            Text(ElapsedTime.format(since: date, now: context.date) + " " + l.t("ago", "тому"))
-                .monospacedDigit()
-                .help(date.formatted(date: .abbreviated, time: .standard))
+        Group {
+            if engine.panelVisible {
+                TimelineView(.periodic(from: Date(), by: 1)) { context in
+                    label(now: context.date)
+                }
+            } else {
+                label(now: Date())
+            }
         }
     }
 
+    private func label(now: Date) -> some View {
+        Text(ElapsedTime.format(since: date, now: now) + " " + l.t("ago", "тому"))
+            .monospacedDigit()
+            .help(date.formatted(date: .abbreviated, time: .standard))
+    }
 }
 
 extension ScoreConfidence {
@@ -169,7 +179,7 @@ struct ChannelPlot: View {
                             Text(SpeedTestState(phase: .failed(error)).label(l)).foregroundColor(.orange)
                         }
                         if let attempt = state.lastAttempt {
-                            HStack { Text(l.t("Last attempt", "Остання спроба")); ElapsedAttemptTime(date: attempt, l: l) }
+                            HStack { Text(l.t("Last attempt", "Остання спроба")); ElapsedAttemptTime(date: attempt, l: l, engine: engine) }
                         }
                     }
                     Spacer()

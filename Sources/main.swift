@@ -122,6 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let panel = panel, let button = statusItem?.button else { return }
         positionPanel(panel, relativeTo: button)
         panel.makeKeyAndOrderFront(nil)
+        engine?.panelVisible = true
         NSApp.activate(ignoringOtherApps: true)
         installEventMonitors()
     }
@@ -130,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func closePanel() {
         removeEventMonitors()
         panel?.orderOut(nil)
+        engine?.panelVisible = false
     }
 
     private func positionPanel(_ panel: FloatingPopoverPanel, relativeTo button: NSStatusBarButton) {
